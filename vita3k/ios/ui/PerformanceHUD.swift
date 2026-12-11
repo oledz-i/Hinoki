@@ -191,7 +191,7 @@ final class PerformanceHUDView: UIView {
             history.add(json)
             let pacing = String(format: "%.1f skipped/s, %.0f ms/s waiting", skipsPerSecond, waitMsPerSecond)
             history.add("Output \(outputFPS) FPS, generated \(generatedFPS) FPS, uneven \(irregular), peak present gap \(peak.formatted()) ms, \(pacing)")
-            benchmark.sample(fps: Double(sample.fps), outputFPS: Double(outputFPS), gap: peak, memory: sample.memoryUsed)
+            benchmark.sample(fps: Double(sample.fps), outputFPS: Double(outputFPS), gap: peak, memory: sample.memoryUsed, skips: skipsPerSecond, shaders: sample.shadersCompiled)
             recordAfter = now + 0.9
         }
         guard active else { return }
@@ -446,6 +446,9 @@ final class GameInputHUD: UILabel {
 @MainActor
 final class GameSceneBenchmark {
     private var destination: String?
+    private var historyKey = ""
+    private var setup = ""
+    private var readings: [SceneRun.Reading] = []
     private var samples: [Double] = []
     private var outputs: [Double] = []
     private var lastSampleAt = 0.0
@@ -463,12 +466,17 @@ final class GameSceneBenchmark {
     func start(titleId: String, is3DS: Bool, profile: GamePerformanceProfile, finish: @escaping () -> Void) {
         cancel()
         destination = Self.key(titleId: titleId, is3DS: is3DS, profile: profile)
+        historyKey = SceneRun.key(titleId, is3DS)
+        let backend = is3DS ? ((N3DSSettings.sessionUsesMetal ?? (N3DSSettings.effective("graphics_api") == "3")) ? "Metal" : "Vulkan") : (ProcessInfo.processInfo.environment["V3K_RENDERER"] ?? Renderer.effective(for: titleId)).capitalized
+        let fg = is3DS ? N3DSSettings.effective("frame_generation") != "0" : v3k_frame_generation_enabled()
+        setup = [backend, profile.title, fg ? "FG on" : "FG off"].joined(separator: " · ")
         highestThermal = ProcessInfo.processInfo.thermalState.rawValue
         self.finish = finish
     }
 
     func cancel() {
         destination = nil
+        readings.removeAll(keepingCapacity: true)
         samples.removeAll(keepingCapacity: true)
         outputs.removeAll(keepingCapacity: true)
         lastSampleAt = 0
@@ -477,13 +485,15 @@ final class GameSceneBenchmark {
         finish = nil
     }
 
-    func sample(fps: Double, outputFPS: Double? = nil, gap: Double, memory: UInt64) {
+    func sample(fps: Double, outputFPS: Double? = nil, gap: Double, memory: UInt64, skips: Double? = nil, shaders: Int? = nil) {
         guard let destination else { return }
         guard UIApplication.shared.applicationState == .active else { cancel(); return }
         let now = ProcessInfo.processInfo.systemUptime
         if lastSampleAt > 0 && now - lastSampleAt > 2.5 { cancel(); return }
         guard fps.isFinite, fps > 0 else { return }
         lastSampleAt = now
+        readings.append(.init(fps: fps, output: outputFPS, gap: gap, mib: Double(memory) / 1048576,
+                              skips: skips, shaders: shaders, thermal: ProcessInfo.processInfo.thermalState.rawValue))
         samples.append(fps)
         if let outputFPS, outputFPS > 0 { outputs.append(outputFPS) }
         largestGap = max(largestGap, gap)
@@ -503,6 +513,8 @@ final class GameSceneBenchmark {
         }
         let thermal = ["Nominal", "Fair", "Serious", "Critical"]
         if thermal.indices.contains(highestThermal) { report += " · \(L(thermal[highestThermal]))" }
+        let run = SceneRun(id: UUID(), date: Date(), setup: setup, build: String(cString: v3k_version()), report: report, readings: readings)
+        SceneRun.save([run] + SceneRun.load(historyKey).prefix(11), historyKey)
         UserDefaults.standard.set(report, forKey: destination)
         let complete = finish
         cancel()

@@ -66,6 +66,7 @@ enum FrameGeneration {
     }
 
     static func apply(for titleId: String) {
+        v3k_set_metal_hud_mode(UInt32(clamping: UserDefaults.standard.integer(forKey: "hinoki.hudMode.\(titleId)")))
         v3k_set_metal_frame_generation_target(metalTarget(for: titleId))
         v3k_set_frame_generation_continuous(isContinuous(for: titleId))
         v3k_set_frame_generation(isOn(for: titleId))
@@ -91,6 +92,34 @@ enum GamePerformanceProfile: String, CaseIterable, Identifiable {
     }
 }
 
+enum VitaRecovery: String, CaseIterable {
+    case normal, clean, alternate
+    @MainActor static var pending: [String: VitaRecovery] = [:]
+}
+
+private struct RecoverySection: View {
+    let app: GameApp
+    @State private var mode = VitaRecovery.normal
+
+    var body: some View {
+        Section {
+            Picker("Next launch", selection: $mode) {
+                Text("Normal").tag(VitaRecovery.normal)
+                Text("Clean graphics").tag(VitaRecovery.clean)
+                Text("Clean graphics and switch renderer").tag(VitaRecovery.alternate)
+            }
+            .onAppear { mode = VitaRecovery.pending[app.titleId] ?? .normal }
+            .onValueChange(of: mode) { _, value in
+                VitaRecovery.pending[app.titleId] = value == .normal ? nil : value
+            }
+        } header: {
+            Text("Recovery launch")
+        } footer: {
+            Text("Applies once before closing Hinoki. Runs at 1× with bilinear filtering, surface sync and the original aspect. Skips mods, disk shader cache, 60 FPS hack and frame generation. Your settings and cache files stay intact.")
+        }
+    }
+}
+
 struct GamePerformanceProfilePicker: View {
     let app: GameApp
     @State private var profile: GamePerformanceProfile
@@ -103,6 +132,11 @@ struct GamePerformanceProfilePicker: View {
 
     var body: some View {
         Section {
+            NavigationLink {
+                SceneLab(app: app)
+            } label: {
+                Label("Performance lab", systemImage: "chart.bar.xaxis")
+            }
             Picker("Performance profile", selection: $profile) {
                 ForEach(GamePerformanceProfile.allCases) { item in
                     Text(item.title).tag(item)
@@ -204,6 +238,7 @@ struct GameSettingsView: View {
     @State private var preciseMath = false
     @State private var frameGeneration = false
     @State private var frameGenerationContinuous = false
+    @State private var hudMode = 0
     @State private var metalFrameTarget: UInt32 = 0
     @State private var vertexRealignOff = false
     @State private var pstvChoice = 0
@@ -255,6 +290,7 @@ struct GameSettingsView: View {
                     SaveStatesSection(app: app)
                 }
                 GamePerformanceProfilePicker(app: app)
+                if !app.is3DS { RecoverySection(app: app) }
                 settingsSection
                 contentSection
                 patchesSection
@@ -491,7 +527,20 @@ struct GameSettingsView: View {
                     }
                 }
                 toggle("Stretch to screen", \.stretchDisplay, "stretch-display", "Fills the whole screen instead of keeping the Vita's shape.")
-                toggle("Widescreen (experimental)", \.widescreen, "widescreen", "Widens 3D scenes to fill the screen instead of stretching them. The HUD and menus still stretch. Takes effect on the next launch of the game.")
+                toggle("Widescreen (experimental)", \.widescreen, "widescreen", "Expands compatible 3D views on wide displays. For fixed artwork or movies, turn off both stretch and widescreen to preserve the original picture. Relaunch to apply.")
+                if settings.widescreen {
+                    Picker("Metal HUD protection", selection: Binding(get: { hudMode }, set: { value in
+                        hudMode = value
+                        UserDefaults.standard.set(value, forKey: "hinoki.hudMode.\(app.titleId)")
+                        if VitaSession.titleId == app.titleId { v3k_set_metal_hud_mode(UInt32(value)) }
+                    })) {
+                        Text("Standard").tag(0)
+                        Text("Extended").tag(2)
+                        Text("Off").tag(1)
+                    }
+                    Text("Standard centers flat, blended overlays. Try Extended for stretched dialogue or icons. Turn protection off if effects or touch targets shift.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             Toggle(isOn: Binding(get: { frameGeneration }, set: { on in
                 frameGeneration = on
@@ -878,6 +927,7 @@ struct GameSettingsView: View {
         preciseMath = UserDefaults.standard.bool(forKey: "v3k.preciseMath.\(app.titleId)")
         frameGeneration = FrameGeneration.isOn(for: app.titleId)
         frameGenerationContinuous = FrameGeneration.isContinuous(for: app.titleId)
+        hudMode = UserDefaults.standard.integer(forKey: "hinoki.hudMode.\(app.titleId)")
         metalFrameTarget = FrameGeneration.metalTarget(for: app.titleId)
         vertexRealignOff = UserDefaults.standard.bool(forKey: "v3k.vertexRealignOff.\(app.titleId)")
         pstvChoice = UserDefaults.standard.integer(forKey: "v3k.pstv.\(app.titleId)")
@@ -1123,5 +1173,140 @@ enum MemoryMappingMode: String, CaseIterable, Identifiable {
         case .nativeBuffer: return "Game and GPU share memory. Can fix stretched or broken 3D models; a little slower."
         case .off: return "Slowest. Only for games that break with the other two. Surface sync won't work."
         }
+    }
+}
+
+struct SceneRun: Codable, Identifiable {
+    struct Reading: Codable {
+        let fps: Double
+        let output: Double?
+        let gap: Double
+        let mib: Double
+        let skips: Double?
+        let shaders: Int?
+        let thermal: Int
+    }
+
+    let id: UUID
+    let date: Date
+    let setup: String
+    let build: String
+    let report: String
+    let readings: [Reading]
+    var average: Double { readings.map(\.fps).reduce(0, +) / Double(max(1, readings.count)) }
+    var peak: Double { readings.map(\.mib).max() ?? 0 }
+    var gap: Double { readings.map(\.gap).max() ?? 0 }
+
+    static func key(_ id: String, _ is3DS: Bool) -> String {
+        "hinoki.runs.\(is3DS ? "3ds" : "vita").\(id)"
+    }
+
+    static func load(_ key: String) -> [Self] {
+        guard let data = UserDefaults.standard.data(forKey: key) else { return [] }
+        return (try? JSONDecoder().decode([SceneRun].self, from: data)) ?? []
+    }
+
+    static func save(_ runs: [Self], _ key: String) {
+        if let data = try? JSONEncoder().encode(runs) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+}
+
+private struct SceneLab: View {
+    let app: GameApp
+    @State private var runs: [SceneRun] = []
+    @State private var reference: SceneRun?
+    @State private var copied: UUID?
+    private var key: String { SceneRun.key(app.titleId, app.is3DS) }
+
+    var body: some View {
+        List {
+            Section {
+                Text("Choose Benchmark scene in the game menu. Repeat the same scene after changing one setting. The last 12 runs stay here.")
+                if let reference {
+                    Text(reference.setup).bold()
+                    Text(reference.report).font(.caption)
+                    Button("Clear baseline") {
+                        self.reference = nil
+                        UserDefaults.standard.removeObject(forKey: key + ".baseline")
+                    }
+                }
+            } header: { Text("Baseline") }
+            ForEach(runs) { run in
+                Section {
+                    Text(run.setup).font(.headline)
+                    Text(run.report).font(.subheadline)
+                    if let reference, reference.id != run.id {
+                        Text(delta(run, reference)).font(.caption.monospacedDigit())
+                    }
+                    SceneTrace(run: run)
+                    Button("Use as baseline") {
+                        reference = run
+                        SceneRun.save([run], key + ".baseline")
+                    }
+                    Button(copied == run.id ? "Copied" : "Copy run as JSON") {
+                        if let data = try? JSONEncoder().encode(run) {
+                            UIPasteboard.general.string = String(decoding: data, as: UTF8.self)
+                            copied = run.id
+                        }
+                    }
+                } header: { Text(run.date.formatted()) }
+                  footer: { Text(run.build) }
+            }
+        }
+        .navigationTitle("Performance lab")
+        .onAppear {
+            runs = SceneRun.load(key)
+            reference = SceneRun.load(key + ".baseline").first
+        }
+    }
+
+    private func delta(_ run: SceneRun, _ baseline: SceneRun) -> String {
+        var text = String(format: "%+.1f FPS · %+.1f MiB", run.average - baseline.average, run.peak - baseline.peak)
+        if run.gap > 0 && baseline.gap > 0 {
+            text += String(format: " · %+.1f ms peak gap", run.gap - baseline.gap)
+        }
+        return text
+    }
+}
+
+private struct SceneTrace: View {
+    let run: SceneRun
+    @State private var index = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            let ceiling = max(1, run.readings.map(\.fps).max() ?? 1)
+            HStack(alignment: .bottom, spacing: 4) {
+                ForEach(run.readings.indices, id: \.self) { i in
+                    let value = run.readings[i].fps
+                    Button { index = i } label: {
+                        RoundedRectangle(cornerRadius: 3)
+                            .fill(index == i ? Color.accentColor : Color.secondary.opacity(0.45))
+                            .frame(height: CGFloat(64 * value / ceiling))
+                            .frame(maxWidth: .infinity, minHeight: 64, alignment: .bottom)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Sample \(i + 1), \(Int(value)) FPS")
+                }
+            }
+            if run.readings.indices.contains(index) {
+                let point = run.readings[index]
+                Text(details(point)).font(.caption.monospacedDigit())
+            }
+        }
+    }
+
+    private func details(_ point: SceneRun.Reading) -> String {
+        var parts = [String(format: "#%d  %.1f FPS", index + 1, point.fps), String(format: "%.0f MiB", point.mib)]
+        if let output = point.output { parts.append(String(format: "%.0f presented", output)) }
+        if point.gap > 0 { parts.append(String(format: "%.1f ms peak gap", point.gap)) }
+        if let skips = point.skips { parts.append(String(format: "%.1f skipped/s", skips)) }
+        if let shaders = point.shaders { parts.append("\(shaders) shaders") }
+        let thermal = ["Nominal", "Fair", "Serious", "Critical"]
+        if thermal.indices.contains(point.thermal) { parts.append(thermal[point.thermal]) }
+        return parts.joined(separator: " · ")
     }
 }

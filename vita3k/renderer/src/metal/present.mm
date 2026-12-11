@@ -227,8 +227,15 @@ static id<MTLTexture> upscale(MetalStateImpl &impl, id<MTLCommandBuffer> command
             LOG_INFO("Metal: MetalFX is not available on this GPU");
             return nil;
         }
+        const bool same_size = entry.scaler_in_w == width && entry.scaler_in_h == height
+            && entry.scaler_out_w == out_w && entry.scaler_out_h == out_h;
+        if (same_size && entry.retry_after) {
+            --entry.retry_after;
+            return nil;
+        }
         if (entry.scaler_in_w != width || entry.scaler_in_h != height
-            || entry.scaler_out_w != out_w || entry.scaler_out_h != out_h) {
+            || entry.scaler_out_w != out_w || entry.scaler_out_h != out_h || !entry.scaler) {
+            entry.retry_after = 0;
             MTLFXSpatialScalerDescriptor *descriptor = [MTLFXSpatialScalerDescriptor new];
             descriptor.inputWidth = width;
             descriptor.inputHeight = height;
@@ -245,6 +252,7 @@ static id<MTLTexture> upscale(MetalStateImpl &impl, id<MTLCommandBuffer> command
             entry.scaler_output = nil;
             entry.scaler = [descriptor newSpatialScalerWithDevice:impl.device];
             if (!entry.scaler) {
+                entry.retry_after = 300;
                 LOG_WARN("Metal: MetalFX refused a {}x{} to {}x{} scaler", width, height, out_w, out_h);
                 return nil;
             }
@@ -253,6 +261,7 @@ static id<MTLTexture> upscale(MetalStateImpl &impl, id<MTLCommandBuffer> command
             output.storageMode = MTLStorageModePrivate;
             entry.scaler_output = [impl.device newTextureWithDescriptor:output];
             if (!entry.scaler_output) {
+                entry.retry_after = 60;
                 entry.scaler = nil;
                 return nil;
             }
@@ -274,8 +283,10 @@ static id<MTLTexture> upscale(MetalStateImpl &impl, id<MTLCommandBuffer> command
                 descriptor.usage = required | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
                 descriptor.storageMode = MTLStorageModePrivate;
                 entry.scaler_input = [impl.device newTextureWithDescriptor:descriptor];
-                if (!entry.scaler_input)
+                if (!entry.scaler_input) {
+                    entry.retry_after = 60;
                     return nil;
+                }
             }
 
             // Crop or normalize the format and swizzle only when MetalFX requires it.
@@ -284,6 +295,8 @@ static id<MTLTexture> upscale(MetalStateImpl &impl, id<MTLCommandBuffer> command
             pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             pass.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> encoder = [command_buffer renderCommandEncoderWithDescriptor:pass];
+            if (!encoder)
+                return nil;
             const float tw = static_cast<float>(source.width), th = static_cast<float>(source.height);
             draw_picture(encoder, presenter.pipeline_rgba, source, presenter.nearest, 0.0f, offset_y / th, width / tw, (offset_y + height) / th);
             [encoder endEncoding];
@@ -364,8 +377,8 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
         constexpr float vita_aspect = static_cast<float>(DEFAULT_RES_WIDTH) / DEFAULT_RES_HEIGHT;
         const bool pixel_perfect = state.fullscreen_hd_res_pixel_perfect && state.fullscreen
             && !(drawable_w % DEFAULT_RES_WIDTH) && !(drawable_h % (DEFAULT_RES_HEIGHT - 4));
-        state.widescreen_x_scale = (state.widescreen_hack && window_aspect > vita_aspect) ? vita_aspect / window_aspect : 1.0f;
-        if ((state.stretch_the_display_area || state.widescreen_hack) && !pixel_perfect && can_stretch(fb_w, fb_h)) {
+        state.widescreen_x_scale = (state.widescreen_hack && !pixel_perfect && window_aspect > vita_aspect) ? vita_aspect / window_aspect : 1.0f;
+        if ((state.stretch_the_display_area || state.widescreen_x_scale < 1.0f) && !pixel_perfect && can_stretch(fb_w, fb_h)) {
             display.viewport_x = 0.0f;
             display.viewport_y = 0.0f;
             display.viewport_w = fb_w;
@@ -477,7 +490,10 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
             between = presenter.frame_gen->record(command_buffer, source, offset_y, width, height, slots, interpolated);
         }
     } else if (presenter.frame_gen && (!generation_on || allowed)) {
-        presenter.frame_gen->reset();
+        if (!vulkan::frame_generation_enabled().load(std::memory_order_relaxed))
+            presenter.frame_gen->release_images();
+        else
+            presenter.frame_gen->reset();
     }
 
     // Use at most one physical refresh for pacing. Basing this delay on a stalled guest feeds the
@@ -494,7 +510,7 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
         bool synthetic;
     };
     std::optional<PendingPresent> pending;
-    const auto show = [&](id<MTLTexture> texture, uint32_t part_y, uint32_t part_w, uint32_t part_h, bool generated) {
+    const auto show = [&](id<MTLTexture> texture, uint32_t part_y, uint32_t part_w, uint32_t part_h, bool generated, unsigned phase = 0) {
         // An extra frame may wait briefly for room. The game already owns a reserved slot.
         const auto slot = generated ? presenter.screen_slots->acquire(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_MSEC)) : real_slot;
         if (!slot)
@@ -515,6 +531,10 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
             return false;
         }
 
+        if (generated && interpolated && !presenter.frame_gen->synthesize(command_buffer, phase, slots)) {
+            presenter.screen_slots->release(*slot);
+            return false;
+        }
         id<MTLTexture> picture = texture;
         float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
         if (texture) {
@@ -524,7 +544,7 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
         }
         if (texture && metalfx) {
             const bool different_size = generated && (part_w != width || part_h != height);
-            id<MTLTexture> upscaled = generated && texture == previous_generated ? previous_upscaled
+            id<MTLTexture> upscaled = generated && !interpolated && texture == previous_generated ? previous_upscaled
                 : upscale(impl, command_buffer, texture, part_y, part_w, part_h, out_w, out_h, different_size);
             if (generated) {
                 previous_generated = texture;
@@ -578,7 +598,7 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
             break;
         bool shown;
         @autoreleasepool {
-            shown = show(between[i], 0, presenter.frame_gen->width(), presenter.frame_gen->height(), true);
+            shown = show(between[i], 0, presenter.frame_gen->width(), presenter.frame_gen->height(), true, i);
         }
         if (!shown)
             break;

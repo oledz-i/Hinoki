@@ -240,7 +240,7 @@ void MetalFXScreenFilter::on_resize() {
     const float window_aspect = static_cast<float>(screen.extent.width) / screen.extent.height;
     const float vita_aspect = static_cast<float>(DEFAULT_RES_WIDTH) / DEFAULT_RES_HEIGHT;
     const bool pixel_perfect = screen.state.fullscreen_hd_res_pixel_perfect & screen.state.fullscreen & !(screen.extent.width % DEFAULT_RES_WIDTH) & !(screen.extent.height % (DEFAULT_RES_HEIGHT - 4));
-    if ((screen.state.stretch_the_display_area || screen.state.widescreen_hack) && !pixel_perfect && can_stretch(static_cast<float>(screen.extent.width), static_cast<float>(screen.extent.height))) {
+    if ((screen.state.stretch_the_display_area || (screen.state.widescreen_hack && window_aspect > vita_aspect)) && !pixel_perfect && can_stretch(static_cast<float>(screen.extent.width), static_cast<float>(screen.extent.height))) {
         output_size = screen.extent;
         output_offset = vk::Extent2D{ 0, 0 };
     } else if (window_aspect > vita_aspect && !pixel_perfect) {

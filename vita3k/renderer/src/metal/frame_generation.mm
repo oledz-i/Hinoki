@@ -115,7 +115,7 @@ MetalFrameGenerator::MetalFrameGenerator(MetalStateImpl &impl)
     descriptor.sAddressMode = MTLSamplerAddressModeClampToEdge;
     descriptor.tAddressMode = MTLSamplerAddressModeClampToEdge;
     sampler = [impl.device newSamplerStateWithDescriptor:descriptor];
-    ok = true;
+    ok = sampler != nil;
     LOG_INFO("Frame generation ready (Metal){}", diff ? "" : " (without still-picture detection)");
 }
 
@@ -142,8 +142,18 @@ void MetalFrameGenerator::create_images(uint32_t w, uint32_t h) {
     field0 = make_image(blocks(l0_w), blocks(l0_h), MTLPixelFormatRGBA16Float);
     field1 = make_image(blocks(l1_w), blocks(l1_h), MTLPixelFormatRGBA16Float);
     field2 = make_image(blocks(l1_w), blocks(l1_h), MTLPixelFormatRGBA16Float);
-    intermediate = {};
+    intermediate = nil;
     LOG_INFO("Frame generation (Metal): {}x{} frames, motion searched at {}x{}", w, h, l1_w, l1_h);
+}
+
+void MetalFrameGenerator::release_images() {
+    reset();
+    hist = {};
+    luma0 = {};
+    luma1 = {};
+    field0 = field1 = field2 = intermediate = nil;
+    hist_w = hist_h = 0;
+    allocation_backoff = 0;
 }
 
 void MetalFrameGenerator::reset() {
@@ -252,12 +262,27 @@ std::array<id<MTLTexture>, MetalFrameGenerator::max_generated> MetalFrameGenerat
         return result;
 
     const bool continuous = vulkan::continuous_frame_generation_enabled();
-    if (!generated_count && continuous) {
-        if (++frames_without_slots >= 2)
+    // Fractional cadence (60 -> 90) needs the immediately preceding source even
+    // on a tick with no output slot. Stop copying once there is no sustained demand.
+    if (!generated_count) {
+        if (++frames_without_slots > 2) {
             history_valid = false;
+            if (frames_without_slots == 120 && hist_w) {
+                hist = {};
+                luma0 = {};
+                luma1 = {};
+                field0 = field1 = field2 = intermediate = nil;
+                hist_w = hist_h = 0;
+            }
+            return result;
+        }
+    } else {
+        frames_without_slots = 0;
+    }
+    if (allocation_backoff) {
+        --allocation_backoff;
         return result;
     }
-    frames_without_slots = 0;
     generated_count = std::min(generated_count, max_generated);
 
     // (the GPU runs the frames' work in order on one queue: the images need no waiting)
@@ -274,6 +299,8 @@ std::array<id<MTLTexture>, MetalFrameGenerator::max_generated> MetalFrameGenerat
         static_pairs = 0;
     }
     if (!hist[0] || !hist[1] || !luma0[0] || !luma0[1] || !luma1[0] || !luma1[1] || !field0 || !field1 || !field2) {
+        hist_w = hist_h = 0;
+        allocation_backoff = 60;
         LOG_WARN_ONCE("Frame generation (Metal): texture allocation failed, presenting the game frame");
         return result;
     }
@@ -282,6 +309,11 @@ std::array<id<MTLTexture>, MetalFrameGenerator::max_generated> MetalFrameGenerat
     const int32_t w = static_cast<int32_t>(hist_w), h = static_cast<int32_t>(hist_h);
 
     id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
+
+    if (!encoder) {
+        history_valid = false;
+        return result;
+    }
 
     // keep the frame
     Params params{};
@@ -310,7 +342,7 @@ std::array<id<MTLTexture>, MetalFrameGenerator::max_generated> MetalFrameGenerat
     const int older = newest;
     const bool still = diff && static_pairs >= 2;
     const bool make = generated_count != 0 && had_history && !still;
-    if (diff && had_history && !diff_pending) {
+    if (diff && had_history && !diff_pending && !diff_running->load(std::memory_order_acquire)) {
         *static_cast<volatile uint32_t *>(diff_buffer.contents) = 0;
         params = Params{};
         params.dst_size[0] = static_cast<int32_t>(l0_w);
@@ -345,15 +377,13 @@ std::array<id<MTLTexture>, MetalFrameGenerator::max_generated> MetalFrameGenerat
             std::fill_n(result.begin(), generated_count, hist[target]);
         return result;
     }
-    for (unsigned i = 0; i < generated_count; ++i) {
-        if (!intermediate[i])
-            intermediate[i] = make_image(hist_w, hist_h, MTLPixelFormatRGBA8Unorm);
-        if (!intermediate[i]) {
-            [encoder endEncoding];
-            if (continuous)
-                std::fill_n(result.begin(), generated_count, hist[target]);
-            return result;
-        }
+    if (!intermediate)
+        intermediate = make_image(hist_w, hist_h, MTLPixelFormatRGBA8Unorm);
+    if (!intermediate) {
+        [encoder endEncoding];
+        if (continuous)
+            std::fill_n(result.begin(), generated_count, hist[target]);
+        return result;
     }
     interpolated = true;
     // motion: coarse, then finer from it
@@ -381,21 +411,29 @@ std::array<id<MTLTexture>, MetalFrameGenerator::max_generated> MetalFrameGenerat
     params.dst_size[1] = static_cast<int32_t>(blocks(l1_h));
     dispatch(encoder, smooth, { field1, nil, nil }, field2, blocks(l1_w), blocks(l1_h), &params);
 
-    for (unsigned i = 0; i < generated_count; ++i) {
-        params = Params{};
-        params.src_size[0] = static_cast<int32_t>(i + 1);
-        params.src_size[1] = static_cast<int32_t>(generated_count + 1);
-        params.dst_size[0] = w;
-        params.dst_size[1] = h;
-        params.p[0] = static_cast<float>(l1_w);
-        params.p[1] = static_cast<float>(l1_h);
-        params.p[2] = trust_from;
-        params.p[3] = trust_until;
-        dispatch(encoder, synth, { hist[older], hist[target], field2 }, intermediate[i], hist_w, hist_h, &params);
-        result[i] = intermediate[i];
-    }
     [encoder endEncoding];
+    std::fill_n(result.begin(), generated_count, intermediate);
     return result;
+}
+
+// The presenter consumes each phase on the same ordered queue before the next
+// write. A single full-resolution texture serves all three phases at 120 Hz.
+bool MetalFrameGenerator::synthesize(id<MTLCommandBuffer> buffer, unsigned phase, unsigned count) {
+    id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
+    if (!encoder)
+        return false;
+    Params params{};
+    params.src_size[0] = static_cast<int32_t>(phase + 1);
+    params.src_size[1] = static_cast<int32_t>(count + 1);
+    params.dst_size[0] = static_cast<int32_t>(hist_w);
+    params.dst_size[1] = static_cast<int32_t>(hist_h);
+    params.p[0] = static_cast<float>(l1_w);
+    params.p[1] = static_cast<float>(l1_h);
+    params.p[2] = trust_from;
+    params.p[3] = trust_until;
+    dispatch(encoder, synth, { hist[1 - newest], hist[newest], field2 }, intermediate, hist_w, hist_h, &params);
+    [encoder endEncoding];
+    return true;
 }
 
 } // namespace renderer::metal

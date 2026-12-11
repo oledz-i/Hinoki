@@ -479,10 +479,8 @@ public:
     ~RendererMetal() override {
         StopPacer();
         scheduler.Finish();
-        // A made frame may still be on its way to the screen, its callbacks use this renderer.
-        for (int i = 0; i < 200 && fg_busy.load(std::memory_order_acquire); i++) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
+        // Late interpolation callbacks retain only their own resources and cancellation token.
+        fg_epoch->fetch_add(1, std::memory_order_acq_rel);
     }
 
     [[nodiscard]] VideoCore::RasterizerInterface* Rasterizer() override {
@@ -568,6 +566,10 @@ private:
         id<MTLTexture> output = nil;
         u32 in_width{}, in_height{}, out_width{}, out_height{};
         bool failed{};
+        u32 retry_frames{};
+        u32 screen_id{};
+        Layout::DisplayOrientation orientation{};
+        Common::Rectangle<f32> crop{};
         bool has_output{}; ///< `output` holds the scaled result of a game frame
     };
     enum class UpscalePass { Off, Collect, Draw };
@@ -627,20 +629,20 @@ private:
     u32 fg_cur{};
     int fg_prev{-1};
     /// A frame is being made: its callbacks show it and the real frame after it.
-    std::atomic<bool> fg_busy{false};
+    std::shared_ptr<std::atomic<bool>> fg_busy = std::make_shared<std::atomic<bool>>(false);
     /// When the frame in progress was started (steady clock seconds), and a counter that makes
     /// the callbacks of a frame given up on (see RenderGenerated) do nothing.
     std::atomic<double> fg_busy_since{0.0};
-    std::atomic<u32> fg_epoch{0};
+    std::shared_ptr<std::atomic<u32>> fg_epoch = std::make_shared<std::atomic<u32>>(0);
     /// Made frames that failed in a row: when the interpolation rejects every frame, stop.
-    std::atomic<u32> fg_failures{0};
+    std::shared_ptr<std::atomic<u32>> fg_failures = std::make_shared<std::atomic<u32>>(0);
     /// Checks in a row that found the frame generation picture black and the game's screen not
     /// (ProbeFrameGenerationPicture); shared with the GPU's completion handlers.
     std::shared_ptr<std::atomic<int>> fg_black_strikes = std::make_shared<std::atomic<int>>(0);
     u32 fg_probe_counter{};
     /// When the last real frame is set to reach the screen (CACurrentMediaTime), which spaces the
     /// frames after it evenly. Used by the callbacks that show the frames.
-    std::atomic<double> fg_last_real_time{0.0};
+    std::shared_ptr<std::atomic<double>> fg_last_real_time = std::make_shared<std::atomic<double>>(0.0);
     u32 fg_swaps{};      ///< SwapBuffers calls (60 per second of emulation)
     u32 fg_last_swaps{}; ///< fg_swaps at the previous new frame
     u32 plain_last_swaps{}; ///< fg_swaps at the previous frame shown without frame generation
@@ -668,7 +670,7 @@ private:
     /// The same for the made and real frames of frame generation, which are handed over from the
     /// callbacks of the interpolation (one frame at a time, so the values stay in order).
     id<MTLEvent> fg_event = nil;
-    std::atomic<u64> fg_event_value{0};
+    std::shared_ptr<std::atomic<u64>> fg_event_value = std::make_shared<std::atomic<u64>>(0);
     f32 fg_cadence{1.0f}; ///< Swaps per new frame of the game, smoothed: 2 for a 30 FPS game
     bool fg_hz_warned{};  ///< Logged that a 60 FPS game needs a 120 Hz display
     // Adaptive frame generation and pausing (AdaptFrameGeneration), on the emulation thread.
@@ -1126,7 +1128,12 @@ bool RendererMetal::UpscalingActive() {
 bool RendererMetal::EnsureUpscaleSlot(UpscaleSlot& slot, const UpscaleJob& job) {
     if (slot.in_width == job.in_width && slot.in_height == job.in_height &&
         slot.out_width == job.out_width && slot.out_height == job.out_height) {
-        return !slot.failed;
+        if (!slot.failed)
+            return true;
+        if (slot.retry_frames) {
+            --slot.retry_frames;
+            return false;
+        }
     }
     slot = UpscaleSlot{};
     slot.in_width = job.in_width;
@@ -1134,6 +1141,7 @@ bool RendererMetal::EnsureUpscaleSlot(UpscaleSlot& slot, const UpscaleJob& job) 
     slot.out_width = job.out_width;
     slot.out_height = job.out_height;
     slot.failed = true;
+    slot.retry_frames = 180;
 
     if (@available(iOS 16.0, macOS 13.0, *)) {
         id<MTLDevice> device = instance.GetDevice();
@@ -1190,6 +1198,7 @@ void RendererMetal::PrepareUpscaling(const Layout::FramebufferLayout& layout) {
     upscale_cursor = 0;
     upscale_pass = UpscalePass::Off;
     if (!UpscalingActive()) {
+        upscale_slots.clear();
         return;
     }
 
@@ -1197,20 +1206,28 @@ void RendererMetal::PrepareUpscaling(const Layout::FramebufferLayout& layout) {
     upscale_pass = UpscalePass::Collect;
     DrawScreens(nil, layout);
 
-    if (upscale_slots.size() < upscale_jobs.size()) {
+    if (upscale_slots.size() != upscale_jobs.size()) {
         upscale_slots.resize(upscale_jobs.size());
     }
     bool any = false;
     for (std::size_t i = 0; i < upscale_jobs.size(); i++) {
         UpscaleJob& job = upscale_jobs[i];
-        if (!job.eligible || !EnsureUpscaleSlot(upscale_slots[i], job)) {
+        if (!job.eligible) {
+            upscale_slots[i].has_output = false;
+            continue;
+        }
+        if (!EnsureUpscaleSlot(upscale_slots[i], job)) {
             continue;
         }
         UpscaleSlot& slot = upscale_slots[i];
 
         // The game did not present a new frame since the output was made (a 30 fps game shown at
         // 60 Hz), so scaling the same picture again would only burn GPU time.
-        if (slot.has_output && !Core::PerfStats::game_frames_updated) {
+        const auto& tc = job.texcoords;
+        if (slot.has_output && !Core::PerfStats::game_frames_updated &&
+            job.screen_id == slot.screen_id && job.orientation == slot.orientation &&
+            tc.left == slot.crop.left && tc.top == slot.crop.top &&
+            tc.right == slot.crop.right && tc.bottom == slot.crop.bottom) {
             job.ready = true;
             any = true;
             continue;
@@ -1250,6 +1267,9 @@ void RendererMetal::PrepareUpscaling(const Layout::FramebufferLayout& layout) {
             slot.scaler.inputContentWidth = job.in_width;
             slot.scaler.inputContentHeight = job.in_height;
             [slot.scaler encodeToCommandBuffer:scheduler.CommandBuffer()];
+            slot.screen_id = job.screen_id;
+            slot.orientation = job.orientation;
+            slot.crop = job.texcoords;
             slot.has_output = true;
             job.ready = true;
             any = true;
@@ -1450,7 +1470,7 @@ void RendererMetal::RenderToLayer(CAMetalLayer* target, const Layout::Framebuffe
                      "ready {}, busy {})",
                      describe(0), describe(2), layout.width, layout.height,
                      GetQualityOptions().frame_generation, fg_pacer_link != nil ? "on" : "off",
-                     fg_ready, fg_busy.load(std::memory_order_relaxed));
+                     fg_ready, fg_busy->load(std::memory_order_relaxed));
         }
     }
 
@@ -1696,6 +1716,25 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
     const int mode = GetQualityOptions().frame_generation;
     if (mode <= 0 || !g_fg_hooks.prepare || !g_fg_hooks.texture || !g_fg_hooks.interpolate) {
         fg_prev = -1;
+        if (fg_size >= 0 && !fg_busy->load(std::memory_order_acquire)) {
+            fg_ready = false;
+            fg_size = -1;
+            fg_prev_color = -1;
+            fg_color = {};
+            fg_made = {};
+            fx_interpolator = nil;
+            fx_scaler = nil;
+            fx_scaled = {};
+            fx_small_color = {};
+            fx_depth = nil;
+            fx_motion = nil;
+            fx_small_out = nil;
+            fx_full_out = nil;
+#if AZAHAR_HAS_METALFX
+            fg_upscale = UpscaleSlot{};
+            fx_upscale = UpscaleSlot{};
+#endif
+        }
         return false;
     }
     // Whether the game draws at 30 FPS is counted in emulated time (how many 60 Hz refreshes go
@@ -1759,30 +1798,35 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
         screens.left != fg_screens.left || screens.top != fg_screens.top ||
         screens.right != fg_screens.right || screens.bottom != fg_screens.bottom ||
         size != fg_size || GetQualityOptions().frame_generation_metalfx != fg_metalfx) {
-        // The old setup (the interpolation session and its buffers, the textures, the pacing) may
-        // still be in use by the frame that was last handed over, on a callback thread or the
-        // display link. Rotating the device or swapping the screens changes the size, and
-        // replacing all of it under that frame showed half a picture of unset planes (purple)
-        // and froze the game. Stop the pacing and wait (bounded) for the last frame first.
+        // Keep presenting plain frames while interpolation drains. Never sleep through
+        // a rotation or recycle a session underneath a pending callback.
+        if (fg_busy->load(std::memory_order_acquire)) {
+            fg_prev = -1;
+            if (CACurrentMediaTime() - fg_busy_since.load(std::memory_order_relaxed) <= 0.5)
+                return false;
+            fg_epoch->fetch_add(1, std::memory_order_acq_rel);
+            fg_busy = std::make_shared<std::atomic<bool>>(false);
+        }
         StopPacer();
-        for (int i = 0; i < 250 && fg_busy.load(std::memory_order_acquire); i++) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
-        if (fg_busy.load(std::memory_order_acquire)) {
-            LOG_WARNING(Render, "Frame generation: the last frame is still being made, changing "
-                                "the size anyway");
-        }
+        fg_prev_color = -1;
+        fg_black_strikes = std::make_shared<std::atomic<int>>(0);
         fg_size = size;
         fg_metalfx = GetQualityOptions().frame_generation_metalfx;
         fx_interpolator = nil;
         fx_scaler = nil;
+        fx_scaled = {};
+        fx_small_color = {};
+        fx_depth = nil;
+        fx_motion = nil;
+        fx_small_out = nil;
+        fx_full_out = nil;
         fx_failed = false;
         fg_layout_width = layout.width;
         fg_layout_height = layout.height;
         fg_screens = screens;
         fg_prev = -1;
         fg_ready = false;
-        fg_failures.store(0, std::memory_order_relaxed);
+        fg_failures->store(0, std::memory_order_relaxed);
         // The interpolation works on a copy of the chosen size (half the size is about a quarter
         // of the work), and the made frame is scaled back up. Only the chosen size: when the
         // interpolation refuses it, frame generation stays off rather than picking another size.
@@ -1862,7 +1906,7 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
         fg_prev = -1;
         return false;
     }
-    if (fg_ready && fg_failures.load(std::memory_order_relaxed) >= 120) {
+    if (fg_ready && fg_failures->load(std::memory_order_relaxed) >= 120) {
         LOG_WARNING(Render, "Frame generation stopped: the interpolation rejected 120 frames in a "
                             "row");
         fg_ready = false;
@@ -2468,7 +2512,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     // The frames go to the screen from the callbacks of the interpolation, in order. While the
     // previous ones are still on their way, this frame is dropped: the emulation never waits for
     // frame generation, and a frame shown out of order would be worse than one not shown.
-    if (fg_busy.load(std::memory_order_acquire)) {
+    if (fg_busy->load(std::memory_order_acquire)) {
         // A frame whose interpolation never reports back (seen as both screens staying black
         // while the game runs on) must not hold every later frame back forever: after a while
         // it is given up on, and its callbacks, should they ever come, do nothing.
@@ -2478,9 +2522,10 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             LOG_WARNING(Render, "Frame generation: a frame did not finish in {:.0f} ms, "
                                 "giving it up",
                         (now_s - since) * 1000.0);
-            fg_epoch.fetch_add(1, std::memory_order_acq_rel);
-            fg_busy.store(false, std::memory_order_release);
-            fg_failures.fetch_add(30, std::memory_order_relaxed);
+            fg_epoch->fetch_add(1, std::memory_order_acq_rel);
+            fg_busy = std::make_shared<std::atomic<bool>>(false);
+            fg_prev = -1;
+            fg_failures->fetch_add(30, std::memory_order_relaxed);
         } else {
             Stats().fg_skipped.fetch_add(1, std::memory_order_relaxed);
             Stats().adapt_fg_skipped.fetch_add(1, std::memory_order_relaxed);
@@ -2525,7 +2570,26 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
 #endif
 
     const u32 previous = fg_prev >= 0 ? static_cast<u32>(fg_prev) : 0;
-    const bool make_between = fg_prev >= 0;
+    // Generated images are read by the display queue too. A slow display may
+    // still own a texture after the producer has wrapped its ring.
+    bool make_between = fg_prev >= 0;
+    if (make_between) {
+        make_between = false;
+        for (u32 step = 1; step <= FG_MADE; ++step) {
+            const u32 index = (fg_made_index + step) % FG_MADE;
+            id<MTLTexture> candidate = fg_made[index];
+            if (fg_pacer) {
+                std::scoped_lock lock{fg_pacer->mutex};
+                if (fg_pacer->Uses(candidate))
+                    continue;
+            } else if (presentation_reads->Contains((__bridge const void*)candidate)) {
+                continue;
+            }
+            fg_made_index = index;
+            make_between = true;
+            break;
+        }
+    }
     const u32 source = fg_cur;
     const u32 destination = (fg_cur + 2) % FG_SLOTS;
     id<MTLTexture> between_luma = (__bridge id<MTLTexture>)g_fg_hooks.texture(destination, 0);
@@ -2555,7 +2619,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             fx_buffer = [fx_queue commandBuffer];
             fx_buffer.label = @"MetalFX frame interpolation";
             [fx_buffer encodeWaitForEvent:fx_event value:fx_event_value];
-            id<MTLTexture> made = fg_made[(fg_made_index + 1) % FG_MADE];
+            id<MTLTexture> made = fg_made[fg_made_index];
             id<MTLTexture> in_current = current;
             id<MTLTexture> in_previous = fg_color[fg_prev_color];
             id<MTLTexture> out = fx_full_out;
@@ -2656,22 +2720,21 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                    0.1);
 
     fg_busy_since.store(CACurrentMediaTime(), std::memory_order_relaxed);
-    fg_busy.store(true, std::memory_order_release);
-    std::atomic<bool>* busy = &fg_busy;
-    const u32 epoch = fg_epoch.load(std::memory_order_acquire);
-    std::atomic<u32>* epoch_now = &fg_epoch;
-    std::atomic<u32>* failures = &fg_failures;
-    std::atomic<double>* last_real_time = &fg_last_real_time;
+    fg_busy->store(true, std::memory_order_release);
+    const auto busy = fg_busy;
+    const u32 epoch = fg_epoch->load(std::memory_order_acquire);
+    const auto epoch_now = fg_epoch;
+    const auto failures = fg_failures;
+    const auto last_real_time = fg_last_real_time;
     id<MTLCommandQueue> queue = instance.GetCommandQueue();
     if (fg_event == nil) {
         fg_event = [instance.GetDevice() newEvent];
     }
     id<MTLEvent> present_event = fg_event;
-    std::atomic<u64>* present_value = &fg_event_value;
+    const auto present_value = fg_event_value;
     // Display-driven pacing: the frames go to the display link instead of being presented here.
     const bool paced = GetQualityOptions().frame_generation_display_paced && StartPacer(target);
     const std::shared_ptr<DisplayPacer> pacer = paced ? fg_pacer : nullptr;
-    fg_made_index = (fg_made_index + 1) % FG_MADE;
     id<MTLTexture> made_texture = fg_made[fg_made_index];
     id<MTLRenderPipelineState> color_pipeline = present_pipeline;
     id<MTLSamplerState> color_sampler = present_samplers[0];
@@ -2699,6 +2762,10 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         }
         made = made && (use_fx || (between_luma != nil && between_chroma != nil));
         id<MTLCommandBuffer> buffer = [queue commandBuffer];
+        if (!buffer) {
+            busy->store(false, std::memory_order_release);
+            return;
+        }
         const auto begin = [&](id<MTLTexture> to) {
             MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
             pass.colorAttachments[0].texture = to;
@@ -2853,6 +2920,13 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     if (use_fx) {
         // The interpolator's own buffer: the frame is shown when the GPU has made it.
         [fx_buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
+          if (epoch_now->load(std::memory_order_acquire) != epoch)
+              return;
+          if (done.status != MTLCommandBufferStatusCompleted) {
+              failures->fetch_add(1, std::memory_order_relaxed);
+              (*show)(false);
+              return;
+          }
           const double gpu_seconds = done.GPUEndTime - done.GPUStartTime;
           if (gpu_seconds > 0.0) {
               Stats().fg_ns.fetch_add(static_cast<u64>(gpu_seconds * 1e9),
@@ -2867,8 +2941,12 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         }];
         [fx_buffer commit];
     }
-    [scheduler.CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
-      if (use_fx) {
+    [scheduler.CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer> done) {
+      if (use_fx || epoch_now->load(std::memory_order_acquire) != epoch) {
+          return;
+      }
+      if (done.status != MTLCommandBufferStatusCompleted) {
+          busy->store(false, std::memory_order_release);
           return;
       }
       if (!make_between) {
@@ -3078,7 +3156,7 @@ bool RendererMetal::RenderPacedPlain(const Layout::FramebufferLayout& layout) {
         layout.height != fg_layout_height) {
         return false;
     }
-    if (fg_busy.load(std::memory_order_acquire)) {
+    if (fg_busy->load(std::memory_order_acquire)) {
         // A pair is still being made: this frame would get ahead of it.
         return true;
     }

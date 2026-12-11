@@ -51,8 +51,13 @@ void PipelineCache::init_archive() {
     msl_cache_path = impl->state.shaders_path / fmt::format("metal-1-{}-{}", shader::CURRENT_VERSION, impl->state.get_features_mask());
     std::error_code ec;
     fs::create_directories(msl_cache_path, ec);
-    if (ec)
+    if (ec) {
         msl_cache_path.clear();
+        return;
+    }
+    cache_writer = dispatch_queue_create("hinoki.metal.shader-cache",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    cache_capacity = dispatch_semaphore_create(8);
 }
 
 void PipelineCache::save_archive() {
@@ -77,7 +82,12 @@ static MslShader read_msl(const fs::path &path) {
         return {};
     shader.needs_precise_math = precise != 0;
     shader.uses_invariance = invariant != 0;
-    shader.source.assign(std::istreambuf_iterator<char>(file), {});
+    const auto offset = file.tellg();
+    if (offset < 0 || static_cast<uint64_t>(offset) >= size)
+        return {};
+    shader.source.resize(size - static_cast<uint64_t>(offset));
+    if (!file.read(shader.source.data(), shader.source.size()))
+        return {};
     return shader;
 }
 
@@ -373,8 +383,17 @@ id<MTLFunction> PipelineCache::retrieve_function(const SceGxmProgram &program, c
         LOG_INFO("Metal: {} shader {} took {} ms", is_vertex ? "vertex" : "fragment", hex_string(hash), took);
 
     functions[key] = function;
-    if (refreshed && !path.empty())
-        write_msl(path, msl);
+    // Keep disk latency off the draw thread. A full queue only drops a cache
+    // write. Both the translated shader and the render pipeline remain usable.
+    if (refreshed && !path.empty() && msl.source.size() <= (1u << 20)
+        && dispatch_semaphore_wait(cache_capacity, DISPATCH_TIME_NOW) == 0) {
+        auto capacity = cache_capacity;
+        auto job = std::make_shared<MslShader>(std::move(msl));
+        dispatch_async(cache_writer, ^{
+            write_msl(path, *job);
+            dispatch_semaphore_signal(capacity);
+        });
+    }
     state.shaders_count_compiled++;
     return function;
 }
@@ -600,6 +619,10 @@ id<MTLDepthStencilState> PipelineCache::no_depth_stencil() {
 }
 
 void PipelineCache::cleanup() {
+    if (cache_writer)
+        dispatch_sync(cache_writer, ^{});
+    cache_writer = nil;
+    cache_capacity = nil;
     archive_initialized = false;
     msl_cache_path.clear();
     pipelines.clear();

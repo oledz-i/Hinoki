@@ -23,6 +23,7 @@
 #include <renderer/texture_cache.h>
 #include <util/align.h>
 #include <util/log.h>
+#include <util/presentation.h>
 
 #include <algorithm>
 #include <cmath>
@@ -583,14 +584,38 @@ static void draw_impl(MetalContext &context, SceGxmPrimitiveType type, SceGxmInd
         [encoder setTriangleFillMode:lines ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
         bound.fill = static_cast<int>(lines);
     }
-    if (!bound.has_viewport || std::memcmp(&bound.viewport, &ctx.viewport, sizeof(MTLViewport)) != 0) {
-        [encoder setViewport:ctx.viewport];
-        bound.viewport = ctx.viewport;
+    // Perspective vertices are corrected in the shader. Flat HUDs bypass that
+    // path. Remap the viewport and its clip rectangle together, leaving opaque
+    // scene copies, mask passes and off-aspect render targets untouched.
+    MTLViewport viewport = ctx.viewport;
+    double hud_scale = 1.0;
+    if (context.state.widescreen_x_scale < 1.0f && !maskupdate && gxm_fragment_program.renderer_data) {
+        const auto mode = presentation::metal_hud_mode().load(std::memory_order_relaxed);
+        const auto &fragment = *static_cast<const MetalFragmentProgram *>(gxm_fragment_program.renderer_data.get());
+        const bool overlay = record.viewport_flat || (mode == 2 && record.front_depth_func == SCE_GXM_DEPTH_FUNC_ALWAYS
+            && record.front_depth_write_mode != SCE_GXM_DEPTH_WRITE_ENABLED);
+        const double aspect = double(ctx.target_width) / std::max(1.0, double(ctx.target_height));
+        if (mode != 1 && overlay && fragment.blend_enable && aspect >= 1.60 && aspect <= 1.90
+            && ctx.target_width >= 480 && viewport.width == ctx.target_width && viewport.originX == 0.0) {
+            hud_scale = context.state.widescreen_x_scale;
+            viewport.originX = viewport.width * (1.0 - hud_scale) * 0.5;
+            viewport.width *= hud_scale;
+        }
+    }
+    if (!bound.has_viewport || std::memcmp(&bound.viewport, &viewport, sizeof(MTLViewport)) != 0) {
+        [encoder setViewport:viewport];
+        bound.viewport = viewport;
         bound.has_viewport = true;
     }
     {
         // Metal wants the scissor inside the attachments
         MTLScissorRect scissor = ctx.scissor;
+        if (hud_scale < 1.0 && scissor.width) {
+            const double left = viewport.originX + hud_scale * scissor.x;
+            const double right = left + hud_scale * scissor.width;
+            scissor.x = static_cast<NSUInteger>(std::floor(left));
+            scissor.width = static_cast<NSUInteger>(std::ceil(right)) - scissor.x;
+        }
         scissor.x = std::min<NSUInteger>(scissor.x, ctx.target_width);
         scissor.y = std::min<NSUInteger>(scissor.y, ctx.target_height);
         scissor.width = std::min<NSUInteger>(scissor.width, ctx.target_width - scissor.x);
@@ -638,7 +663,7 @@ static void draw_impl(MetalContext &context, SceGxmPrimitiveType type, SceGxmInd
         vert.z_scale = record.z_scale;
         vert.screen_width = ctx.render_target->width / context.state.res_multiplier;
         vert.screen_height = ctx.render_target->height / context.state.res_multiplier;
-        vert.wide_x_scale = widescreen_scale(context, vert.screen_width, vert.screen_height);
+        vert.wide_x_scale = hud_scale < 1.0 ? 1.0f : widescreen_scale(context, vert.screen_width, vert.screen_height);
         vert.wide_attr_shift = 0.0f;
 
         auto &frag = ctx.frag_ublock.base_block;

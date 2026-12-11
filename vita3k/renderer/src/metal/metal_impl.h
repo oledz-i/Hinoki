@@ -245,6 +245,8 @@ private:
     id<MTLRenderPipelineState> make_pipeline(MTLRenderPipelineDescriptor *descriptor, NSError **error);
     bool archive_initialized = false;
     fs::path msl_cache_path;
+    dispatch_queue_t cache_writer = nil;
+    dispatch_semaphore_t cache_capacity = nil;
     id<MTLFunction> retrieve_function(const SceGxmProgram &program, const Sha256Hash &hash, bool is_vertex, bool point_size,
         const shader::Hints &hints);
 
@@ -296,6 +298,8 @@ public:
     static constexpr unsigned max_generated = 3;
     std::array<id<MTLTexture>, max_generated> record(id<MTLCommandBuffer> command_buffer, id<MTLTexture> source,
         uint32_t offset_y, uint32_t width, uint32_t height, unsigned generated_count, bool &interpolated);
+    bool synthesize(id<MTLCommandBuffer> buffer, unsigned phase, unsigned count);
+    void release_images();
     void reset();
     uint32_t width() const { return hist_w; }
     uint32_t height() const { return hist_h; }
@@ -307,7 +311,7 @@ private:
     id<MTLSamplerState> sampler = nil;
     std::array<id<MTLTexture>, 2> hist{}, luma1{}, luma0{};
     id<MTLTexture> field0 = nil, field1 = nil, field2 = nil;
-    std::array<id<MTLTexture>, max_generated> intermediate{};
+    id<MTLTexture> intermediate = nil;
     uint32_t hist_w = 0, hist_h = 0, l1_w = 0, l1_h = 0, l0_w = 0, l0_h = 0;
     int newest = 0;
     bool history_valid = false;
@@ -324,6 +328,7 @@ private:
     double slot_credit = 0.0;
     unsigned previous_target = 0;
     unsigned frames_without_slots = 0;
+    unsigned allocation_backoff = 0;
     bool active = false;
     int in_range_run = 0;
     int out_of_range_run = 0;
@@ -338,6 +343,7 @@ private:
 // ---------------------------------------------------------------- presentation (present.mm)
 
 struct SpatialScaler {
+    unsigned retry_after = 0;
     id<MTLFXSpatialScaler> scaler = nil;
     id<MTLTexture> scaler_input = nil;
     id<MTLTexture> scaler_output = nil;

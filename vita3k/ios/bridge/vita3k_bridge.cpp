@@ -2567,6 +2567,10 @@ bool v3k_frame_generation_enabled(void) {
     return renderer::vulkan::frame_generation_enabled().load(std::memory_order_relaxed);
 }
 
+void v3k_set_metal_hud_mode(unsigned mode) {
+    presentation::metal_hud_mode().store(mode <= 2 ? mode : 0, std::memory_order_relaxed);
+}
+
 void v3k_set_metal_frame_generation_target(unsigned hz) {
     presentation::metal_target_hz().store(hz == 60 || hz == 90 || hz == 120 ? hz : 0, std::memory_order_relaxed);
 }
