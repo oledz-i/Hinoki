@@ -94,16 +94,34 @@ bool Presenter::init(MetalStateImpl &impl) {
     // at most this many frames are on their way to the screen (the game waits beyond that)
     for (auto &slot : frames_in_flight)
         slot = dispatch_semaphore_create(1);
-    screens_free = dispatch_semaphore_create(screen_count);
+    screen_slots = std::make_shared<ScreenSlots>();
     present_queue = dispatch_queue_create("Vita Metal presentation",
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     return pipeline && pipeline_rgba && init_overlay_pipeline(impl, layer ? layer.pixelFormat : MTLPixelFormatBGRA8Unorm);
 }
 
-void Presenter::cleanup() {
-    // what is still on its way to the screen goes first
+std::optional<size_t> Presenter::ScreenSlots::acquire(dispatch_time_t deadline) {
+    if (dispatch_semaphore_wait(available, deadline) != 0)
+        return std::nullopt;
+    // Only the render thread takes slots. Completion handlers only return them.
+    const unsigned bit = free_mask.load(std::memory_order_acquire);
+    const unsigned index = static_cast<unsigned>(__builtin_ctz(bit));
+    free_mask.fetch_and(~(1u << index), std::memory_order_acq_rel);
+    return index;
+}
+
+void Presenter::ScreenSlots::release(size_t index) {
+    free_mask.fetch_or(1u << index, std::memory_order_release);
+    dispatch_semaphore_signal(available);
+}
+
+void Presenter::drain_presentations() {
     if (present_queue)
         dispatch_sync(present_queue, ^{});
+}
+
+void Presenter::cleanup() {
+    screen_slots.reset();
     screens = {};
     memory_frames = {};
     overlay_vertices = {};
@@ -127,24 +145,28 @@ static void draw_picture(id<MTLRenderCommandEncoder> encoder, id<MTLRenderPipeli
 // image into it and presents it. A plain member function on purpose: the block below must only see
 // its own copies (a block made inside a [&] lambda took the lambda's references to the render
 // thread's stack, which were gone by the time the queue ran it: the 1-dcb952b crash at boot).
-void Presenter::present_async(MetalStateImpl &impl, id<MTLTexture> screen, bool generated, bool synthetic, double after) {
+void Presenter::present_async(MetalStateImpl &impl, id<MTLCommandBuffer> producer, size_t slot, bool generated, bool synthetic, double after) {
+    id<MTLTexture> screen = screens[slot];
     CAMetalLayer *target_layer = layer;
     id<MTLCommandQueue> target_queue = impl.queue;
     id<MTLRenderPipelineState> copy_pipeline = pipeline;
     id<MTLSamplerState> copy_nearest = nearest;
     id<MTLSamplerState> copy_linear = linear;
-    dispatch_semaphore_t free_screens = screens_free;
-    if (!target_layer || !target_queue || !copy_pipeline || !screen) {
-        dispatch_semaphore_signal(free_screens);
-        return;
-    }
+    auto slots = screen_slots;
     dispatch_async(present_queue, ^{
         @autoreleasepool {
-            id<CAMetalDrawable> drawable = [target_layer nextDrawable];
-            id<MTLCommandBuffer> copy = drawable ? [target_queue commandBuffer] : nil;
+            id<CAMetalDrawable> drawable = target_queue && copy_pipeline && screen ? [target_layer nextDrawable] : nil;
+            // A skipped drawable still has a producer using the texture. Wait here, off the render
+            // thread, and never show the contents of a failed render command buffer.
+            [producer waitUntilCompleted];
+            if (producer.status == MTLCommandBufferStatusError) {
+                LOG_WARN_ONCE("Metal: frame rendering failed (code {}), skipping the picture", producer.error.code);
+            }
+            id<MTLCommandBuffer> copy = drawable && producer.status == MTLCommandBufferStatusCompleted
+                ? [target_queue commandBuffer] : nil;
             if (!copy) {
                 presentation::counters().skipped.fetch_add(1, std::memory_order_relaxed);
-                dispatch_semaphore_signal(free_screens);
+                slots->release(slot);
                 return;
             }
             copy.label = @"Present";
@@ -154,6 +176,11 @@ void Presenter::present_async(MetalStateImpl &impl, id<MTLTexture> screen, bool 
             pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             pass.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> encoder = [copy renderCommandEncoderWithDescriptor:pass];
+            if (!encoder) {
+                presentation::counters().skipped.fetch_add(1, std::memory_order_relaxed);
+                slots->release(slot);
+                return;
+            }
             [encoder setViewport:MTLViewport{ 0, 0, static_cast<double>(target.width), static_cast<double>(target.height), 0, 1 }];
             const bool same_size = target.width == screen.width && target.height == screen.height;
             draw_picture(encoder, copy_pipeline, screen, same_size ? copy_nearest : copy_linear, 0.0f, 0.0f, 1.0f, 1.0f);
@@ -171,8 +198,10 @@ void Presenter::present_async(MetalStateImpl &impl, id<MTLTexture> screen, bool 
                 [copy presentDrawable:drawable afterMinimumDuration:after];
             else
                 [copy presentDrawable:drawable];
-            [copy addCompletedHandler:^(id<MTLCommandBuffer>) {
-                dispatch_semaphore_signal(free_screens);
+            [copy addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                if (completed.status != MTLCommandBufferStatusCompleted)
+                    presentation::counters().skipped.fetch_add(1, std::memory_order_relaxed);
+                slots->release(slot);
             }];
             [copy commit];
         }
@@ -278,7 +307,7 @@ static const uint32_t *guest_picture(const DisplayFrameInfo &frame, MemState &me
 static void present_frame_impl(MetalState &state, DisplayState &display, MemState &mem) {
     MetalStateImpl &impl = *state.impl;
     Presenter &presenter = impl.presenter;
-    if (!presenter.layer || !presenter.pipeline || !presenter.screens_free || !presenter.present_queue)
+    if (!presenter.layer || !presenter.pipeline || !presenter.screen_slots || !presenter.present_queue)
         return;
 
     DisplayFrameInfo frame;
@@ -390,11 +419,10 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     }
     // Reserve a picture for the game before spending any queue space on generated frames.
     const auto wait_start = std::chrono::steady_clock::now();
-    const long timed_out = dispatch_semaphore_wait(presenter.screens_free,
-        dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC));
+    const auto real_slot = presenter.screen_slots->acquire(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC));
     presentation::counters().wait_ns.fetch_add(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_start).count(), std::memory_order_relaxed);
-    if (timed_out) {
+    if (!real_slot) {
         dispatch_semaphore_signal(semaphore);
         presentation::counters().skipped.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -449,18 +477,17 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     // then waits for a drawable, copies the image into it and presents it. Waiting for drawables on
     // the render thread held up the game's draws for most of each frame (the log's "waited 950 ms/s").
     struct PendingPresent {
-        id<MTLTexture> screen;
+        size_t slot;
         bool generated;
         bool synthetic;
     };
-    std::vector<PendingPresent> pending;
+    std::optional<PendingPresent> pending;
     const auto show = [&](id<MTLTexture> texture, uint32_t part_y, uint32_t part_w, uint32_t part_h, bool generated) {
         // An extra frame may wait briefly for room. The game already owns a reserved slot.
-        if (generated && dispatch_semaphore_wait(presenter.screens_free,
-                dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_MSEC)) != 0) {
+        const auto slot = generated ? presenter.screen_slots->acquire(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_MSEC)) : real_slot;
+        if (!slot)
             return false;
-        }
-        __strong id<MTLTexture> &screen = presenter.screens[presenter.next_screen];
+        __strong id<MTLTexture> &screen = presenter.screens[*slot];
         if (!screen || screen.width != static_cast<NSUInteger>(drawable_w) || screen.height != static_cast<NSUInteger>(drawable_h)) {
             MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:presenter.layer.pixelFormat
                                                                                                   width:drawable_w
@@ -471,11 +498,10 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
             screen = [impl.device newTextureWithDescriptor:descriptor];
         }
         if (!screen) {
-            dispatch_semaphore_signal(presenter.screens_free);
+            presenter.screen_slots->release(*slot);
             presentation::counters().skipped.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        presenter.next_screen = (presenter.next_screen + 1) % Presenter::screen_count;
 
         id<MTLTexture> picture = texture;
         float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
@@ -507,6 +533,11 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
         pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> encoder = [command_buffer renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) {
+            presenter.screen_slots->release(*slot);
+            presentation::counters().skipped.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
         [encoder setViewport:MTLViewport{ display.viewport_x, display.viewport_y, display.viewport_w, display.viewport_h, 0, 1 }];
         if (picture)
             draw_picture(encoder, presenter.pipeline, picture, smooth ? presenter.linear : presenter.nearest, u0, v0, u1, v1);
@@ -514,7 +545,7 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
             draw_overlays(impl, encoder, *state.overlay_manager, display);
         [encoder endEncoding];
 
-        pending.push_back({ screen, generated, generated && interpolated });
+        pending = PendingPresent{ *slot, generated, generated && interpolated };
         return true;
     };
 
@@ -522,9 +553,9 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     // order: the queue's copy runs after the picture on the GPU)
     const auto submit = [&](id<MTLCommandBuffer> buffer) {
         [buffer commit];
-        for (const PendingPresent &entry : pending)
-            presenter.present_async(impl, entry.screen, entry.generated, entry.synthetic, minimum_duration);
-        pending.clear();
+        if (pending)
+            presenter.present_async(impl, buffer, pending->slot, pending->generated, pending->synthetic, minimum_duration);
+        pending.reset();
     };
 
     for (unsigned i = 0; i < slots; ++i) {
@@ -605,6 +636,8 @@ static std::vector<uint32_t> dump_picture_impl(MetalState &state, DisplayState &
     pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> encoder = [command_buffer renderCommandEncoderWithDescriptor:pass];
+    if (!encoder)
+        return {};
     const float tw = static_cast<float>(source.width), th = static_cast<float>(source.height);
     draw_picture(encoder, impl.presenter.pipeline_rgba, source, impl.presenter.nearest, 0.0f, offset_y / th, width / tw, (offset_y + height) / th);
     [encoder endEncoding];

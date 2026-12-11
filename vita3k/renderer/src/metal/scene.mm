@@ -144,7 +144,8 @@ static void set_context_impl(MetalContext &context, MemState &mem, MetalRenderTa
         clear.colorAttachments[0].loadAction = MTLLoadActionClear;
         clear.colorAttachments[0].clearColor = MTLClearColorMake(initial, initial, initial, initial);
         clear.colorAttachments[0].storeAction = MTLStoreActionStore;
-        [[ctx.command_buffer renderCommandEncoderWithDescriptor:clear] endEncoding];
+        if (ctx.mask_texture)
+            [[ctx.command_buffer renderCommandEncoderWithDescriptor:clear] endEncoding];
     } else {
         ctx.mask_texture = nil;
     }
@@ -184,7 +185,7 @@ void VisibilityPool::give_back(id<MTLBuffer> buffer) {
 }
 
 void MetalContextImpl::begin_pass(bool maskupdate) {
-    if (encoder || !command_buffer)
+    if (encoder || !command_buffer || target_width == 0 || target_height == 0)
         return;
 
     if (maskupdate) {
@@ -238,10 +239,12 @@ void MetalContextImpl::begin_pass(bool maskupdate) {
         if (!visibility_results)
             visibility_results = visibility_pool->take(impl().device);
         pass.visibilityResultBuffer = visibility_results;
-        pass_counts_samples = visibility_results != nil;
+        pass_counts_samples = visibility_results.contents != nullptr;
     }
 
     encoder = [command_buffer renderCommandEncoderWithDescriptor:pass];
+    if (!encoder)
+        return;
     // later passes of the same scene carry on from this one
     color_clear = false;
     depth_load = true;

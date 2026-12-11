@@ -247,8 +247,7 @@ void write_signal(int sig, uintptr_t pc, const char *image, uintptr_t offset, ui
     uintptr_t unhandled_host = 0;
     uint32_t unhandled_guest = 0;
     bool unhandled_write = false;
-    last_unhandled_access(unhandled_host, unhandled_guest, unhandled_write);
-    if (unhandled_host) {
+    if (last_unhandled_access(unhandled_host, unhandled_guest, unhandled_write)) {
         safe_write(fd, unhandled_write ? "\nUnhandled memory write at " : "\nUnhandled memory read at ");
         safe_write_hex(fd, unhandled_host);
         if (unhandled_guest) {

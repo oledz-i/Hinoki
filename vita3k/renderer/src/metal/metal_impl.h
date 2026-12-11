@@ -376,14 +376,21 @@ struct Presenter {
     std::array<OverlayVertices, max_in_flight> overlay_vertices{};
     size_t next_upload = 0;
 
-    // Screen-sized pictures waiting for the presentation queue (which waits for drawables, so the
-    // render thread doesn't). screens_free counts those not in use.
+    // A drawable can be skipped while an earlier picture is still on the GPU. Track ownership
+    // by texture so an out-of-order release cannot make an in-flight texture available again.
     static constexpr size_t screen_count = 4;
+    struct ScreenSlots {
+        dispatch_semaphore_t available = dispatch_semaphore_create(screen_count);
+        std::atomic<unsigned> free_mask{ (1u << screen_count) - 1 };
+
+        std::optional<size_t> acquire(dispatch_time_t deadline);
+        void release(size_t index);
+    };
     std::array<id<MTLTexture>, screen_count> screens{};
-    size_t next_screen = 0;
-    dispatch_semaphore_t screens_free = nil;
+    std::shared_ptr<ScreenSlots> screen_slots;
     dispatch_queue_t present_queue = nil;
-    void present_async(MetalStateImpl &impl, id<MTLTexture> screen, bool generated, bool synthetic, double after);
+    void present_async(MetalStateImpl &impl, id<MTLCommandBuffer> producer, size_t slot, bool generated, bool synthetic, double after);
+    void drain_presentations();
 
     std::string filter = "Bilinear";
     // Interpolated and guest images can have different source resolutions.

@@ -460,6 +460,14 @@ void set_current_config(EmuEnvState &emuenv, const std::string &app_path) {
     }
 #endif
     set_backend_renderer(emuenv, emuenv.cfg.current_config.backend_renderer);
+#if defined(VITA3K_PLATFORM_IOS) && defined(VITA3K_HAS_METAL)
+    if (emuenv.backend_renderer == renderer::Backend::Metal && app_path == "PCSE00084") {
+        // The title requires Native buffer mapping, which native Metal does not implement.
+        // Apply this at session setup so save-state relaunches use the same renderer.
+        emuenv.backend_renderer = renderer::Backend::Vulkan;
+        LOG_WARN("{}: using Vulkan for this session because the game requires Native buffer mapping", app_path);
+    }
+#endif
     emuenv.audio.set_global_volume(emuenv.cfg.current_config.audio_volume / 100.f);
     lang::set_locale(emuenv.cfg.current_config.sys_lang);
 }

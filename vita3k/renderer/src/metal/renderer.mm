@@ -226,6 +226,8 @@ void MetalState::late_init(const Config &cfg, const std::string_view game_id, Me
 }
 
 void MetalState::cleanup() {
+    // No new presentation commands may be submitted once the GPU fence is queued.
+    impl->presenter.drain_presentations();
     if (impl->queue) {
         // wait for what is still on the GPU
         id<MTLCommandBuffer> last = [impl->queue commandBuffer];

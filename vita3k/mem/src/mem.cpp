@@ -54,24 +54,27 @@ constexpr bool PAGE_NAME_TRACKING = true;
 #endif
 
 // TODO: support multiple handlers
-static std::atomic<uintptr_t> g_unhandled_host{ 0 };
-static std::atomic<uint32_t> g_unhandled_guest{ 0 };
-static std::atomic<bool> g_unhandled_write{ false };
-static std::atomic<uintptr_t> g_unhandled_pc{ 0 };
-static std::atomic<uintptr_t> g_unhandled_lr{ 0 };
-static std::atomic<int> g_unhandled_code{ 0 };
+// Only the faulting thread reads these fields, from its raised crash-report trap.
+static thread_local bool g_has_unhandled_access = false;
+static thread_local uintptr_t g_unhandled_host = 0;
+static thread_local uint32_t g_unhandled_guest = 0;
+static thread_local bool g_unhandled_write = false;
+static thread_local uintptr_t g_unhandled_pc = 0;
+static thread_local uintptr_t g_unhandled_lr = 0;
+static thread_local int g_unhandled_code = 0;
 static MemState *g_mem_for_reports = nullptr;
 
-void last_unhandled_access(uintptr_t &host_address, uint32_t &guest_address, bool &write) noexcept {
-    host_address = g_unhandled_host.load();
-    guest_address = g_unhandled_guest.load();
-    write = g_unhandled_write.load();
+bool last_unhandled_access(uintptr_t &host_address, uint32_t &guest_address, bool &write) noexcept {
+    host_address = g_unhandled_host;
+    guest_address = g_unhandled_guest;
+    write = g_unhandled_write;
+    return g_has_unhandled_access;
 }
 
 void last_unhandled_code(uintptr_t &pc, uintptr_t &lr, int &si_code) noexcept {
-    pc = g_unhandled_pc.load();
-    lr = g_unhandled_lr.load();
-    si_code = g_unhandled_code.load();
+    pc = g_unhandled_pc;
+    lr = g_unhandled_lr;
+    si_code = g_unhandled_code;
 }
 
 static AccessViolationHandler access_violation_handler;
@@ -194,11 +197,6 @@ bool init(MemState &state, const bool use_page_table) {
     };
     register_access_violation_handler(handler);
     g_mem_for_reports = &state;
-    g_unhandled_host = 0;
-    g_unhandled_guest = 0;
-    g_unhandled_pc = 0;
-    g_unhandled_lr = 0;
-    g_unhandled_code = 0;
 
     const Address null_address = alloc_inner(state, 0, state.host_page_size / STANDARD_PAGE_SIZE, "null", true);
     assert(null_address == 0);
@@ -887,6 +885,12 @@ static void signal_handler(int sig, siginfo_t *info, void *uct) noexcept {
     g_unhandled_pc = fault_pc;
     g_unhandled_lr = fault_lr;
     g_unhandled_code = info->si_code;
+    g_has_unhandled_access = true;
+#if defined(VITA3K_PLATFORM_IOS)
+    // Report on the faulting thread before any logging can block on a lock it interrupted.
+    raise(SIGTRAP);
+    _exit(128 + sig);
+#else
     LOG_CRITICAL("Unhandled {} {} 0x{:X} (guest address 0x{:X}){} by code at 0x{:X} (called from 0x{:X}), signal {} code {}",
         is_executing ? "execution" : (is_writing ? "write" : "read"),
         "at", fault, guest, guest ? "" : ": outside guest memory", fault_pc, fault_lr, sig, info->si_code);
@@ -913,7 +917,7 @@ static void signal_handler(int sig, siginfo_t *info, void *uct) noexcept {
     if (auto logger = spdlog::default_logger())
         logger->flush();
     raise(SIGTRAP);
-    return;
+#endif
 }
 
 static void register_access_violation_handler(const AccessViolationHandler &handler) {
