@@ -249,6 +249,70 @@ edit(SINK, "constexpr std::array sink_details = {\n", """constexpr std::array si
 """)
 
 # ---- 2e2. microphone: Hinoki's (src/hinoki/mic_ios.mm) in the Cubeb slot, like the audio out ----
+# Bound float PCM before converting it back to int16. SoundTouch can overshoot at transients.
+STRETCH = "src/audio_core/time_stretch.cpp"
+edit(STRETCH,
+     """        std::vector<soundtouch::SAMPLETYPE> float_in(2 * num_in);
+        std::vector<soundtouch::SAMPLETYPE> float_out(2 * num_out);""",
+     """        // HINOKI: reuse scratch on the audio callback thread.
+        thread_local std::vector<soundtouch::SAMPLETYPE> float_in;
+        thread_local std::vector<soundtouch::SAMPLETYPE> float_out;
+        float_in.resize(2 * num_in);
+        float_out.resize(2 * num_out);""")
+edit(STRETCH,
+     """        sound_touch->putSamples(float_in.data(), static_cast<u32>(num_in));""",
+     """        if (num_in != 0) { // HINOKI: flush with no input without passing a null sample buffer.
+            sound_touch->putSamples(float_in.data(), static_cast<u32>(num_in));
+        }""")
+edit(STRETCH,
+     """        for (std::size_t i = 0; i < (2 * num_out); i++) {
+            const s16 temp = static_cast<s16>(float_out[i] * std::numeric_limits<s16>::max());
+            out[i] = temp;
+        }""",
+     """        // HINOKI: a peak outside the signed PCM range must saturate, never wrap or overflow.
+        for (std::size_t i = 0; i < 2 * samples_received; i++) {
+            const double sample = static_cast<double>(float_out[i]) * std::numeric_limits<s16>::max();
+            out[i] = std::isnan(sample) ? 0 : static_cast<s16>(std::clamp(
+                sample, static_cast<double>(std::numeric_limits<s16>::min()),
+                static_cast<double>(std::numeric_limits<s16>::max())));
+        }""")
+edit(STRETCH,
+     """        sound_touch->putSamples(reinterpret_cast<const soundtouch::SAMPLETYPE*>(in),
+                                static_cast<u32>(num_in));""",
+     """        if (num_in != 0) { // HINOKI: a flush can have no input.
+            sound_touch->putSamples(reinterpret_cast<const soundtouch::SAMPLETYPE*>(in),
+                                    static_cast<u32>(num_in));
+        }""")
+
+DSP = "src/audio_core/dsp_interface.cpp"
+edit(DSP,
+     """    sink->SetCallback(
+        [this](s16* buffer, std::size_t num_frames) { OutputCallback(buffer, num_frames); });
+    time_stretcher.SetOutputSampleRate(sink->GetNativeSampleRate());""",
+     """    // HINOKI: prepare the stretcher before RemoteIO can invoke this callback.
+    time_stretcher.SetOutputSampleRate(sink->GetNativeSampleRate());
+    sink->SetCallback(
+        [this](s16* buffer, std::size_t num_frames) { OutputCallback(buffer, num_frames); });""")
+edit(DSP,
+     """    // Hold last emitted frame; this prevents popping.
+    for (std::size_t i = frames_written; i < num_frames; i++) {
+        std::memcpy(buffer + 2 * i, &last_frame[0], 2 * sizeof(s16));
+    }""",
+     """    // HINOKI: fade a starved stream to silence over up to 5 ms to avoid a held sample and clicks.
+    if (frames_written < num_frames) {
+        const auto fade = std::min<std::size_t>(num_frames - frames_written, native_sample_rate / 200);
+        for (std::size_t i = 0; i < fade; ++i) {
+            for (std::size_t channel = 0; channel < 2; ++channel) {
+                buffer[2 * (frames_written + i) + channel] = static_cast<s16>(
+                    static_cast<int>(last_frame[channel]) * static_cast<int>(fade - i - 1) /
+                    static_cast<int>(fade));
+            }
+        }
+        std::fill(buffer + 2 * (frames_written + fade), buffer + 2 * num_frames, s16{0});
+        last_frame[0] = last_frame[1] = 0;
+    }""")
+
+# ---- 2e3. microphone ----
 INP = "src/audio_core/input_details.cpp"
 edit(INP, "namespace AudioCore {\nnamespace {\n", """namespace AudioCore {
 #ifdef HAVE_HINOKI_SINK

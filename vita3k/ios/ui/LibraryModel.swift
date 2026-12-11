@@ -246,16 +246,30 @@ final class LibraryModel: ObservableObject {
 
     private var jitPolling = false
 
-    func reload() {
+    func reload(deferHousekeeping: Bool = false) {
         reloadJIT()
         firmwareState = v3k_firmware_state()
         if let json = takeString(v3k_apps_json()), let data = json.data(using: .utf8),
            let decoded = try? JSONDecoder().decode([GameApp].self, from: data) {
             let sorted = decoded.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
             if sorted != apps { apps = sorted }
-            if #available(iOS 16.0, *) { HinokiGame.remember(sorted) }
-            HinokiSpotlight.index(sorted)
         }
+        if let json = takeString(v3k_settings_json()), let data = json.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(EmulatorSettings.self, from: data) {
+            settings = decoded
+        }
+        if deferHousekeeping {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.refreshLibraryHousekeeping()
+            }
+        } else {
+            refreshLibraryHousekeeping()
+        }
+    }
+
+    private func refreshLibraryHousekeeping() {
+        if #available(iOS 16.0, *) { HinokiGame.remember(apps) }
+        HinokiSpotlight.index(apps)
         fetch3DSArt()
         // Cloud saves: once per app launch, both ways (newer saves from the user's other devices)
         if !Self.cloudSyncedAtStart && !apps.isEmpty && CloudSaves.shared.isOn {
@@ -266,10 +280,6 @@ final class LibraryModel: ObservableObject {
         if let json = takeString(v3k_storage_info_json()), let data = json.data(using: .utf8),
            let decoded = try? JSONDecoder().decode(StorageInfo.self, from: data) {
             storage = decoded
-        }
-        if let json = takeString(v3k_settings_json()), let data = json.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode(EmulatorSettings.self, from: data) {
-            settings = decoded
         }
     }
 

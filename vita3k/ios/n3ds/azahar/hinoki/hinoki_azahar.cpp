@@ -852,6 +852,21 @@ void EndGameWindow() {
     g_window_update_pending = false;
 }
 
+static bool NeedsNewLeafVulkan(u64 program_id) {
+    switch (program_id) {
+    case 0x0004000000086200: // Japan
+    case 0x0004000000086300: // North America
+    case 0x0004000000086400: // Europe
+    case 0x0004000000198D00: // Welcome amiibo, Japan
+    case 0x0004000000198E00: // Welcome amiibo, North America
+    case 0x0004000000198F00: // Welcome amiibo, Europe
+    case 0x0004000000199000: // Welcome amiibo, Korea
+        return true;
+    default:
+        return false;
+    }
+}
+
 void EmulationThread(std::string path, azh_event_fn events, void* context) {
     // The CPU, the 3DS GPU and the frame pacing all run here: a performance core (common/thread.cpp)
     Common::SetCurrentThreadName("Azahar");
@@ -862,9 +877,16 @@ void EmulationThread(std::string path, azh_event_fn events, void* context) {
     };
 
     FileUtil::SetCurrentRomPath(path);
+    bool new_leaf_fallback = false;
     if (auto loader = Loader::GetLoader(path)) {
         u64 program_id = 0;
         loader->ReadProgramId(program_id);
+        if (Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Metal &&
+            NeedsNewLeafVulkan(program_id)) {
+            Settings::values.graphics_api = Settings::GraphicsAPI::Vulkan;
+            new_leaf_fallback = true;
+            LOG_INFO(Frontend, "New Leaf: using Vulkan to avoid native Metal display corruption");
+        }
         system.RegisterAppLoaderEarly(loader);
     }
     system.ApplySettings();
@@ -938,7 +960,9 @@ void EmulationThread(std::string path, azh_event_fn events, void* context) {
     system.RegisterCoreLoopThreadId();
     // a: 1 when this session runs as a New 3DS (the setting, or a New 3DS-only game switched to it above):
     // the touch controls show the C-stick and ZL/ZR from that
-    send(AZH_EVENT_RUNNING, Settings::values.is_new_3ds.GetValue() ? 1 : 0, 0, nullptr);
+    const bool using_metal = Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Metal;
+    send(AZH_EVENT_RUNNING, Settings::values.is_new_3ds.GetValue() ? 1 : 0, using_metal ? 3 : 2,
+         new_leaf_fallback ? "New Leaf is running in Vulkan compatibility mode." : nullptr);
     LOG_INFO(Frontend, "New 3DS 804 MHz mode: {}", system.Kernel().GetRunning804MHz() ? "yes (clock boost allowed)" : "no");
 
     auto last_perf = std::chrono::steady_clock::now();

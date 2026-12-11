@@ -51,21 +51,18 @@ enum LibraryHost {
             newWindow.overrideUserInterfaceStyle = .dark
             window = newWindow
         }
-        model.reload()
+        let firstShow = !hasShown
+        if firstShow && !UserDefaults.standard.bool(forKey: "v3k.surfaceSyncOffByDefault") {
+            UserDefaults.standard.set(true, forKey: "v3k.surfaceSyncOffByDefault")
+            model.setBool("surface-sync", false)
+        }
+        model.reload(deferHousekeeping: firstShow)
         updateQuickActions()
         // How the last game ended, when there is something to say (e.g. the GPU kept failing)
         if let message = takeString(v3k_take_session_message()) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { model.lastMessage = message }
         }
-        let firstShow = !hasShown
         hasShown = true
-        if firstShow && !UserDefaults.standard.bool(forKey: "v3k.surfaceSyncOffByDefault") {
-            // Surface sync went back to off by default (on for everything, it crashed Madden NFL 13
-            // at boot): undo the build that switched it on. Per game it can still be turned on.
-            UserDefaults.standard.set(true, forKey: "v3k.surfaceSyncOffByDefault")
-            model.setBool("surface-sync", false)
-            model.reload()
-        }
         if firstShow {
             // After JIT setup (StikDebug pauses the app while it works)
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { model.updateOnlineLists() }
@@ -80,7 +77,7 @@ enum LibraryHost {
         window?.isHidden = false
         updateOrientation()
         window?.makeKeyAndVisible()
-        UIView.animate(withDuration: firstShow ? 0.35 : 0.2, delay: 0, options: [.curveEaseOut]) {
+        UIView.animate(withDuration: 0.2, delay: 0, options: [.curveEaseOut]) {
             window?.alpha = 1
         }
         if firstShow { showContainerHelperHintOnce() }
@@ -280,6 +277,7 @@ enum LibraryHost {
         // The game is about to start: the menu music fades out and stops
         MenuMusic.shared.libraryHidden()
         window?.isHidden = true
+        VitaImageCache.trimForGameplay()
     }
 }
 

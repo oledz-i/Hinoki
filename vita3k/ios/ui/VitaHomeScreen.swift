@@ -1927,15 +1927,23 @@ struct VitaStartScreen: View {
 enum VitaImageCache {
     private static let cache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
-        cache.totalCostLimit = 64 * 1024 * 1024
+        cache.totalCostLimit = 48 * 1024 * 1024
         return cache
     }()
-    private static let missing = NSCache<NSString, NSNumber>()
+    private static let missing: NSCache<NSString, NSNumber> = {
+        let cache = NSCache<NSString, NSNumber>()
+        cache.countLimit = 512
+        return cache
+    }()
 
     /// New pictures appeared on disk (3DS box art downloaded): read everything again
     static func forgetAll() {
         cache.removeAllObjects()
         missing.removeAllObjects()
+    }
+
+    static func trimForGameplay() {
+        cache.removeAllObjects()
     }
 
     static func image(atPath path: String) -> UIImage? {
@@ -1946,7 +1954,9 @@ enum VitaImageCache {
             missing.setObject(1, forKey: key)
             return nil
         }
-        cache.setObject(image, forKey: key, cost: Int(image.size.width * image.size.height * 4))
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height }
+            ?? Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        cache.setObject(image, forKey: key, cost: cost)
         return image
     }
 }

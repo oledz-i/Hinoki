@@ -73,6 +73,7 @@ enum N3DSSettings {
         didSet {
             gameOverrides = [:]
             sessionIsNew3DS = nil
+            sessionUsesMetal = nil
             guard let id = currentGame else { return }
             for key in perGameKeys {
                 if let own = gameValue(key, for: id) { gameOverrides[key] = own }
@@ -109,6 +110,7 @@ enum N3DSSettings {
     /// What the running session really is: the core starts a New 3DS-only game as a New 3DS even in Old
     /// 3DS mode, and says so when the game runs (nil before that)
     static var sessionIsNew3DS: Bool?
+    static var sessionUsesMetal: Bool?
 
     /// New 3DS controls (C-stick, ZL, ZR) for the game being played
     static var new3DS: Bool {
@@ -2391,6 +2393,10 @@ final class N3DSGameViewController: UIViewController {
             // the C-stick and ZL/ZR follow what the session really is (a New 3DS-only game runs as one
             // even in Old 3DS mode)
             N3DSSettings.sessionIsNew3DS = a == 1
+            N3DSSettings.sessionUsesMetal = b == 0 ? nil : b == 3
+            if let text, !text.isEmpty {
+                showToast(L(text))
+            }
             applyControlsVisibility()
             lastLayoutSent = ""; lastPortraitSent = ""
             view.setNeedsLayout()
@@ -2744,7 +2750,7 @@ final class N3DSGameViewController: UIViewController {
     /// The quick menu's picture and sound settings, applied to the running game at once, the same ones as
     /// in Settings › Nintendo 3DS (frame generation and MetalFX need the Metal renderer the game started with)
     private func performanceItems() -> [GameQuickMenuView.Item] {
-        let metal = N3DSSettings.effective("graphics_api") == "3"
+        let metal = N3DSSettings.sessionUsesMetal ?? (N3DSSettings.effective("graphics_api") == "3")
         let metalOnly = L("Metal renderer only")
         let frameGen = Int(N3DSSettings.value("frame_generation")) ?? 0
         let frameGenNames = [L("Off"), L("Games below 40 FPS"),

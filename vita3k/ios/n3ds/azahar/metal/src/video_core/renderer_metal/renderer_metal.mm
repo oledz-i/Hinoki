@@ -39,6 +39,8 @@
 #import <objc/message.h>
 #import <simd/simd.h>
 
+#include <unordered_map>
+
 // MetalFX is weakly linked, the spatial scaler needs iOS 16 / macOS 13.
 #if __has_include(<MetalFX/MetalFX.h>)
 #import <MetalFX/MetalFX.h>
@@ -50,6 +52,27 @@
 MICROPROFILE_DEFINE(Metal_RenderFrame, "Metal", "Render Frame", MP_RGB(128, 128, 64));
 
 namespace Metal {
+
+struct PresentationReads {
+    std::mutex mutex;
+    std::unordered_map<const void*, unsigned> counts;
+
+    bool Contains(const void* texture) {
+        std::scoped_lock lock{mutex};
+        return counts.contains(texture);
+    }
+    void Begin(const void* texture) {
+        std::scoped_lock lock{mutex};
+        ++counts[texture];
+    }
+    void End(const void* texture) {
+        std::scoped_lock lock{mutex};
+        const auto found = counts.find(texture);
+        if (found != counts.end() && --found->second == 0) {
+            counts.erase(found);
+        }
+    }
+};
 
 /// Frames of frame generation waiting for the display (display-driven pacing). The display link
 /// takes the next one at a refresh once the one on screen has been shown for its slot (half a
@@ -69,6 +92,14 @@ struct DisplayPacer {
     };
     std::mutex mutex;
     std::deque<Frame> waiting;
+    // The presentation queue can still be sampling a picture after the display link moves on.
+    std::shared_ptr<PresentationReads> reading;
+    bool Uses(id<MTLTexture> texture) const {
+        return texture == on_screen.texture || reading->Contains((__bridge const void*)texture) ||
+               std::any_of(waiting.begin(), waiting.end(), [texture](const Frame& frame) {
+                   return frame.texture == texture;
+               });
+    }
     double shown_at = 0.0; ///< Presentation time of the frame on screen, 0 for none
     double slot = 1.0 / 60.0;
     id<MTLCommandQueue> command_queue = nil;
@@ -117,6 +148,10 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
 - (void)metalDisplayLink:(CAMetalDisplayLink*)link needsUpdate:(CAMetalDisplayLinkUpdate*)update {
     const std::shared_ptr<Metal::DisplayPacer> p = pacer;
     if (!p) {
+        return;
+    }
+    id<CAMetalDrawable> drawable = update.drawable;
+    if (drawable == nil) {
         return;
     }
     const double target = update.targetPresentationTimestamp;
@@ -200,14 +235,22 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
         } else {
             return; // The frame on screen stays for this refresh
         }
-    }
-    id<CAMetalDrawable> drawable = update.drawable;
-    if (drawable == nil || next.texture == nil) {
-        return;
+        if (next.texture == nil) {
+            return;
+        }
+        p->reading->Begin((__bridge const void*)next.texture);
     }
     const bool own_queue = (next.event != nil || repeat) && p->present_queue != nil;
     id<MTLCommandBuffer> buffer = [own_queue ? p->present_queue : p->command_queue commandBuffer];
-    if (own_queue && next.event != nil && !repeat) {
+    const auto texture_key = (__bridge const void*)next.texture;
+    if (buffer == nil) {
+        p->reading->End(texture_key);
+        return;
+    }
+    [buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+        p->reading->End(texture_key);
+    }];
+    if (own_queue && next.event != nil) {
         [buffer encodeWaitForEvent:next.event value:next.value];
     }
     MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -618,6 +661,7 @@ private:
     /// or waiting is never drawn over (see RenderDisplaySynced).
     static constexpr u32 DS_COLORS = 6;
     std::array<id<MTLTexture>, DS_COLORS> ds_color{};
+    std::shared_ptr<PresentationReads> presentation_reads = std::make_shared<PresentationReads>();
     u32 ds_index{};
     u32 ds_width{}, ds_height{};
     id<MTLEvent> ds_event = nil;
@@ -2322,22 +2366,16 @@ id<MTLTexture> RendererMetal::NextFrameGenerationColor() {
         }
         const id<MTLTexture> candidate = fg_color[fg_color_index];
         if (!pacer) {
-            break;
+            if (!presentation_reads->Contains((__bridge const void*)candidate))
+                return candidate;
+            continue;
         }
         std::scoped_lock lock{pacer->mutex};
-        bool in_use = candidate == pacer->on_screen.texture;
-        for (const DisplayPacer::Frame& frame : pacer->waiting) {
-            in_use = in_use || frame.texture == candidate;
-        }
-        if (!in_use) {
-            break;
+        if (!pacer->Uses(candidate)) {
+            return candidate;
         }
     }
-    if (static_cast<int>(fg_color_index) == fg_prev_color) {
-        // All of them busy: the oldest other one rather than the interpolation's input
-        fg_color_index = (fg_color_index + 1) % FG_COLORS;
-    }
-    return fg_color[fg_color_index];
+    return nil;
 }
 
 void RendererMetal::ProbeFrameGenerationPicture(id<MTLTexture> picture,
@@ -2455,9 +2493,12 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     fg_last_generated = std::chrono::steady_clock::now();
 
     id<MTLTexture> current = NextFrameGenerationColor();
+    if (current == nil) {
+        return; // Keep the last complete picture if the presenter owns every buffer.
+    }
     id<MTLTexture> current_luma = (__bridge id<MTLTexture>)g_fg_hooks.texture(fg_cur, 0);
     id<MTLTexture> current_chroma = (__bridge id<MTLTexture>)g_fg_hooks.texture(fg_cur, 1);
-    if (current == nil || current_luma == nil || current_chroma == nil) {
+    if (current_luma == nil || current_chroma == nil) {
         fg_ready = false;
         return;
     }
@@ -2942,20 +2983,8 @@ bool RendererMetal::RenderDisplaySynced(CAMetalLayer* target,
         return false;
     }
     id<MTLDevice> device = instance.GetDevice();
-    if (ds_width != layout.width || ds_height != layout.height || ds_color[0] == nil) {
-        MTLTextureDescriptor* desc =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                               width:layout.width
-                                                              height:layout.height
-                                                           mipmapped:NO];
-        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-        desc.storageMode = MTLStorageModePrivate;
-        for (auto& texture : ds_color) {
-            texture = [device newTextureWithDescriptor:desc];
-            if (texture == nil) {
-                return false;
-            }
-        }
+    if (ds_width != layout.width || ds_height != layout.height) {
+        ds_color = {};
         ds_width = layout.width;
         ds_height = layout.height;
     }
@@ -2964,6 +2993,8 @@ bool RendererMetal::RenderDisplaySynced(CAMetalLayer* target,
     // Picking the next one in turn drew over the picture on screen when the frames came faster
     // than the display took them, which then showed half-drawn. Frames waiting beyond what the
     // display link keeps are let go first, it would drop them anyway.
+    u32 selected = DS_COLORS;
+    u32 vacant = DS_COLORS;
     {
         std::scoped_lock lock{fg_pacer->mutex};
         while (fg_pacer->waiting.size() > 1 + fg_pacer->min_waiting) {
@@ -2972,16 +3003,31 @@ bool RendererMetal::RenderDisplaySynced(CAMetalLayer* target,
         for (u32 tries = 0; tries < DS_COLORS; ++tries) {
             ds_index = (ds_index + 1) % DS_COLORS;
             const id<MTLTexture> candidate = ds_color[ds_index];
-            bool in_use = candidate == fg_pacer->on_screen.texture;
-            for (const DisplayPacer::Frame& frame : fg_pacer->waiting) {
-                in_use = in_use || frame.texture == candidate;
-            }
-            if (!in_use) {
+            if (candidate == nil) {
+                if (vacant == DS_COLORS)
+                    vacant = ds_index;
+            } else if (!fg_pacer->Uses(candidate)) {
+                selected = ds_index;
                 break;
             }
         }
     }
-    id<MTLTexture> current = ds_color[ds_index];
+    if (selected == DS_COLORS) {
+        if (vacant == DS_COLORS)
+            return true;
+        MTLTextureDescriptor* desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:layout.width
+                                                              height:layout.height
+                                                           mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModePrivate;
+        ds_color[vacant] = [device newTextureWithDescriptor:desc];
+        if (ds_color[vacant] == nil)
+            return false;
+        selected = vacant;
+    }
+    id<MTLTexture> current = ds_color[selected];
 
     // How long this frame of the game lasts: as many of the game's refreshes as swaps went by.
     // With the frame cap every frame gets the same time, the waiting frames absorb the
@@ -3041,7 +3087,7 @@ bool RendererMetal::RenderPacedPlain(const Layout::FramebufferLayout& layout) {
     fg_prev = -1;
     id<MTLTexture> current = NextFrameGenerationColor();
     if (current == nil) {
-        return false;
+        return true;
     }
     scheduler.Flush();
     scheduler.MarkPresentation();
@@ -3087,6 +3133,7 @@ bool RendererMetal::StartPacer(CAMetalLayer* layer) {
             return false;
         }
         auto pacer = std::make_shared<DisplayPacer>();
+        pacer->reading = presentation_reads;
         pacer->command_queue = instance.GetCommandQueue();
         pacer->present_queue = [instance.GetDevice() newCommandQueue];
         pacer->min_waiting =
