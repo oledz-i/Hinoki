@@ -31,6 +31,7 @@
 #include <util/fs.h>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -56,7 +57,8 @@ struct Info {
 
 // Takes a state of the running game into path, with a thumbnail of the screen next to it (path +
 // ".png"). The game stands still while it saves (about a second). Call from a host thread of its own.
-Result save(EmuEnvState &emuenv, const fs::path &path, const std::string &build);
+// The session grants temporary CPU/GPU progress while collecting a state.
+Result save(EmuEnvState &emuenv, const fs::path &path, const std::string &build, const std::function<void(bool)> &set_capture_running);
 
 // The header of a state file
 std::optional<Info> read_info(const fs::path &path, std::string &error);

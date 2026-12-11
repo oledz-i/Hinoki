@@ -2894,13 +2894,12 @@ char *v3k_savestate_folder(const char *title_id) {
 }
 
 bool v3k_savestate_save(const char *path, const char *build, char **message) {
-    auto *emuenv = ios::get_emuenv();
-    if (!emuenv || !path || emuenv->io.title_id.empty()) {
+    if (!path) {
         if (message)
-            *message = dup_string("No PS Vita game is running.");
+            *message = dup_string("No save state path was specified.");
         return false;
     }
-    const savestate::Result result = savestate::save(*emuenv, fs_utils::utf8_to_path(path), build ? build : "");
+    const savestate::Result result = ios::save_game_state(fs_utils::utf8_to_path(path), build ? build : "");
     if (!result.ok && message)
         *message = dup_string(result.error);
     return result.ok;

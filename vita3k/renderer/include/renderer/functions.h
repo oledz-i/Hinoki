@@ -43,6 +43,7 @@ bool create(std::unique_ptr<VertexProgram> &vp, State &state, const SceGxmProgra
 void create(SceGxmSyncObject *sync, State &state);
 void destroy(SceGxmSyncObject *sync, State &state, const std::function<void()> &dealloc);
 void finish(State &state, Context *context);
+bool finish_for_snapshot(State &state);
 
 enum class SyncWaitResult {
     Ready,

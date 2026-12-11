@@ -71,6 +71,7 @@ COMMAND(handle_transfer_fill);
 
 // Sync
 COMMAND(handle_nop);
+COMMAND(snapshot_barrier);
 COMMAND(handle_signal_sync_object);
 COMMAND(handle_wait_sync_object);
 COMMAND(handle_notification);

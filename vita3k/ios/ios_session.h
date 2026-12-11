@@ -33,7 +33,13 @@
 #include <string>
 #include <vector>
 
+namespace savestate {
+struct Result;
+}
+
 namespace ios {
+
+savestate::Result save_game_state(const fs::path &path, const std::string &build);
 
 struct SessionState {
     std::unique_ptr<EmuEnvState> emuenv;

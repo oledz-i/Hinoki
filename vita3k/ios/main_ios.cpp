@@ -47,6 +47,7 @@
 #include <mem/functions.h>
 #include <motion/functions.h>
 #include <renderer/vulkan/device_lost.h>
+#include <savestate/savestate.h>
 #include <sdl-frontend/session.h>
 #include <util/address_space.h>
 #include <util/gpu_memory.h>
@@ -82,6 +83,7 @@
 // The running session, for the pause button and the game menu (main thread only)
 namespace {
 std::atomic<app::AppSessionController *> g_session{ nullptr };
+std::mutex g_save_session_mutex;
 std::atomic<bool> g_user_paused{ false };
 // The watchdog saw no frame for 25 seconds in this session (a frozen game)
 std::atomic<bool> g_session_froze{ false };
@@ -91,6 +93,15 @@ std::atomic<bool> g_session_async_shaders{ false };
 std::atomic<bool> g_session_memory_mapping{ false };
 std::atomic<bool> g_session_config_seen{ false };
 } // namespace
+
+savestate::Result ios::save_game_state(const fs::path &path, const std::string &build) {
+    const std::unique_lock lock(g_save_session_mutex, std::try_to_lock);
+    if (!lock)
+        return { false, "A save state operation is already running." };
+    if (auto *session = g_session.load())
+        return session->save_state(path, build);
+    return { false, "No PS Vita game is running." };
+}
 
 extern "C" void v3k_set_game_paused(int reason, bool paused) {
     app::AppSessionController *session = g_session.load();
@@ -728,7 +739,10 @@ int main(int argc, char *argv[]) {
             const std::lock_guard<std::mutex> lock(g_audio_output_mutex);
             g_audio_output_allowed = false;
         }
-        g_session = nullptr;
+        {
+            const std::lock_guard lock(g_save_session_mutex);
+            g_session = nullptr;
+        }
         g_user_paused = false;
         renderer::vulkan::on_persistent_device_lost() = nullptr;
         const uint32_t gpu_errors = renderer::vulkan::device_lost_count();
@@ -748,8 +762,11 @@ int main(int argc, char *argv[]) {
         if (const std::size_t released = trim_ios_jit_code_cache_pool())
             LOG_INFO("JIT: gave {} MiB of code cache memory back to iOS after the game", released / (1024 * 1024));
 #endif
-        if (!session_controller.last_restore_error.empty())
+        if (!session_controller.last_restore_error.empty()) {
             v3k_set_session_message(("The save state couldn't be loaded: " + session_controller.last_restore_error).c_str());
+        } else if (result != 0 && !seen) {
+            v3k_set_session_message("The game couldn't start. See the log in Settings › About for the startup error.");
+        }
         // High accuracy (shader interlock) made Metal's shader compiler crash on some of a game's shaders
         // (their draws were skipped), then the GPU failed or the game froze: The Amazing Spider-Man on an
         // A13, two sessions alike. Without interlock those shaders are plain ones. Turned off for this

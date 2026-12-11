@@ -120,6 +120,8 @@ struct State {
     Queue<CommandList> priority_command_queue;
     std::condition_variable command_finish_one;
     std::mutex command_finish_one_mutex;
+    uint64_t snapshot_barrier_submitted = 0;
+    uint64_t snapshot_barrier_completed = 0; // Protected by command_finish_one_mutex.
 
     std::condition_variable notification_ready;
     std::mutex notification_mutex;

@@ -25,6 +25,10 @@
 #include <mutex>
 #include <optional>
 
+namespace savestate {
+struct Result;
+}
+
 namespace app {
 
 enum class AppSessionPhase {
@@ -63,6 +67,7 @@ public:
     bool load_and_run();
     bool set_pause_reason(AppSessionPauseReason reason, bool enabled);
     bool set_input_intercepted(bool enabled);
+    savestate::Result save_state(const fs::path &path, const std::string &build);
     bool stop_requested();
     void reset_stop_request();
     void request_stop();
@@ -89,6 +94,8 @@ private:
     bool renderer_initialized = false;
     bool runtime_initialized = false;
     bool input_intercepted = false;
+    bool capture_running = false;
+    std::mutex save_mutex; // Keeps the active runtime alive through a save.
     std::atomic<bool> stop_requested_flag{ false };
     std::function<void()> pause_state_changed_callback;
 };

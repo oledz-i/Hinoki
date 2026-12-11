@@ -84,7 +84,8 @@ enum class CommandOpcode : std::uint8_t {
     NewFrame,
 
     DestroyRenderTarget,
-    DestroyContext
+    DestroyContext,
+    SnapshotBarrier
 };
 
 enum CommandErrorCode {

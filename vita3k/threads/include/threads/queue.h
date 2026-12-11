@@ -106,6 +106,17 @@ public:
         return true;
     }
 
+    bool try_push(const T &item) {
+        {
+            const std::lock_guard lock(mutex_);
+            if (aborted || queue_.size() >= maxPendingCount_)
+                return false;
+            queue_.push(item);
+        }
+        condempty_.notify_one();
+        return true;
+    }
+
     bool wait_space() {
         std::unique_lock<std::mutex> mlock(mutex_);
         cond_.wait(mlock, [&]() { return aborted || queue_.size() < maxPendingCount_; });

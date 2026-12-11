@@ -46,6 +46,12 @@ COMMAND(handle_nop) {
     complete_command(renderer, helper, code_to_finish);
 }
 
+COMMAND(snapshot_barrier) {
+    const std::lock_guard lock(renderer.command_finish_one_mutex);
+    renderer.snapshot_barrier_completed = helper.pop<uint64_t>();
+    renderer.command_finish_one.notify_all();
+}
+
 COMMAND(handle_signal_sync_object) {
     TRACY_FUNC_COMMANDS(handle_signal_sync_object);
     SceGxmSyncObject *sync = helper.pop<Ptr<SceGxmSyncObject>>().get(mem);
@@ -126,33 +132,57 @@ COMMAND(new_frame) {
     }
 }
 
+using FinishClock = std::chrono::steady_clock;
+
+static bool finish_mapped_work(State &state, FinishClock::time_point deadline) {
+    if (state.render_abort.load(std::memory_order_relaxed))
+        return false;
+    if (state.current_backend != Backend::Vulkan || !state.features.enable_memory_mapping)
+        return true;
+
+    auto &vk_state = static_cast<vulkan::VKState &>(state);
+    // The wait thread may call back after a snapshot timed out.
+    const auto promise = std::make_shared<std::promise<void>>();
+    auto callback = std::make_unique<vulkan::CallbackRequestFunction>([promise] { promise->set_value(); });
+    const vulkan::CallbackRequest request{ callback.release() };
+    const bool posted = deadline == FinishClock::time_point::max() ? vk_state.request_queue.push(request)
+                                                                   : vk_state.request_queue.try_push(request);
+    if (!posted) {
+        delete request.callback;
+        return false;
+    }
+
+    auto future = promise->get_future();
+    while (future.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready) {
+        if (state.render_abort.load(std::memory_order_relaxed) || vk_state.request_queue.is_aborted() || FinishClock::now() >= deadline)
+            return false;
+    }
+    return true;
+}
+
 // Client side function
 void finish(State &state, Context *context) {
-    // Add NOP then wait for it
     renderer::send_single_command(state, context, renderer::CommandOpcode::Nop, true, 1);
+    finish_mapped_work(state, FinishClock::time_point::max());
+}
 
-    // unblock game threads if shutting down
-    if (state.render_abort.load(std::memory_order_relaxed))
-        return;
-
-    // Wait for the VK wait thread to finish processing all pending requests.
-    // Push a callback request on the queue and wait for it to be treated
-    if (state.current_backend == Backend::Vulkan && state.features.enable_memory_mapping) {
-        auto &vk_state = static_cast<vulkan::VKState &>(state);
-        // The callback may outlive this wait if rendering aborts.
-        const auto promise = std::make_shared<std::promise<void>>();
-        auto callback = [promise]() {
-            promise->set_value();
-        };
-        vk_state.request_queue.push(vulkan::CallbackRequest{ new vulkan::CallbackRequestFunction(callback) });
-
-        // The wait thread can stop after the abort check above.
-        auto future = promise->get_future();
-        while (future.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready) {
-            if (state.render_abort.load(std::memory_order_relaxed) || vk_state.request_queue.is_aborted())
-                break;
-        }
+bool finish_for_snapshot(State &state) {
+    const auto deadline = FinishClock::now() + std::chrono::seconds(2);
+    std::unique_lock lock(state.command_finish_one_mutex);
+    const uint64_t ticket = ++state.snapshot_barrier_submitted;
+    auto *cmd = make_command(generic_command_allocate, generic_command_free, CommandOpcode::SnapshotBarrier, nullptr, ticket);
+    if (!cmd)
+        return false;
+    if (!state.command_buffer_queue.try_push(CommandList{ .first = cmd, .last = cmd, .context = nullptr })) {
+        generic_command_free(cmd);
+        return false;
     }
+    // The ticket belongs to the renderer and stays valid even if the caller leaves.
+    const bool ready = state.command_finish_one.wait_until(lock, deadline, [&] {
+        return state.snapshot_barrier_completed >= ticket || state.render_abort.load(std::memory_order_relaxed);
+    });
+    lock.unlock();
+    return ready && finish_mapped_work(state, deadline);
 }
 
 int wait_for_status(State &state, int *status, int signal, bool wake_on_equal) {

@@ -200,6 +200,20 @@ bool AppSessionController::set_input_intercepted(const bool enabled) {
     return true;
 }
 
+savestate::Result AppSessionController::save_state(const fs::path &path, const std::string &build) {
+    const std::unique_lock lock_save(save_mutex, std::try_to_lock);
+    if (!lock_save)
+        return { false, "A save state operation is already running." };
+    if (!is_running())
+        return { false, "No PS Vita game is running." };
+
+    return savestate::save(emuenv, path, build, [this](bool running) {
+        const std::lock_guard lock(mutex);
+        capture_running = running;
+        apply_runtime_state_locked();
+    });
+}
+
 bool AppSessionController::stop_requested() {
     std::lock_guard<std::mutex> lock(mutex);
     return stop_requested_flag.load(std::memory_order_relaxed);
@@ -236,6 +250,7 @@ void AppSessionController::stop(const AppSessionStopReason reason) {
         set_phase(AppSessionPhase::Stopping);
     }
 
+    const std::lock_guard lock_save(save_mutex);
     const bool needs_renderer_cleanup = renderer_was_initialized || active_frame_host.has_value();
 
     if (runtime_was_initialized) {
@@ -277,8 +292,14 @@ void AppSessionController::set_pause_state_changed_callback(std::function<void()
 }
 
 void AppSessionController::apply_runtime_state_locked() {
-    const bool paused = active_pause_reasons.load(std::memory_order_relaxed) != 0;
-    emuenv.kernel.set_threads_paused(paused);
+    const auto reasons = active_pause_reasons.load(std::memory_order_relaxed);
+    const bool paused = reasons != 0;
+    // Capture needs CPU and GPU progress past the menu pause. Backgrounding must still
+    // pause both, and audio/input must still honor the menu and user pause reasons.
+    const bool execution_paused = capture_running
+        ? (reasons & to_pause_mask(AppSessionPauseReason::Background)) != 0
+        : paused;
+    emuenv.kernel.set_threads_paused(execution_paused);
 
     if (emuenv.audio.adapter)
         emuenv.audio.switch_state(paused);
@@ -288,7 +309,7 @@ void AppSessionController::apply_runtime_state_locked() {
     const bool overlay_intercepted = paused || input_intercepted;
     emuenv.ctrl.overlay_input_intercepted.store(overlay_intercepted, std::memory_order_relaxed);
 
-    emuenv.renderer->paused.store(paused, std::memory_order_relaxed);
+    emuenv.renderer->paused.store(execution_paused, std::memory_order_relaxed);
 }
 
 void AppSessionController::set_phase(const AppSessionPhase next_phase) {
@@ -308,6 +329,7 @@ void AppSessionController::reset_session_tracking() {
     renderer_initialized = false;
     runtime_initialized = false;
     input_intercepted = false;
+    capture_running = false;
     set_phase(AppSessionPhase::Idle);
 }
 

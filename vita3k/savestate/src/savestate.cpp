@@ -417,8 +417,7 @@ std::vector<mem_snapshot::Allocation> content_ranges(const MemState &mem, const 
 // Lets the game go again however save() ends
 struct Release {
     EmuEnvState &emuenv;
-    bool threads_were_paused;
-    bool renderer_was_paused;
+    const std::function<void(bool)> &set_capture_running;
     bool resumed = false;
     void resume() {
         if (resumed)
@@ -426,11 +425,10 @@ struct Release {
         resumed = true;
         KernelState &kernel = emuenv.kernel;
         kernel.snapshot_boundary_armed = false;
-        // The pause the player asked for comes back before the threads are let go
-        kernel.set_threads_paused(threads_were_paused);
-        kernel.set_snapshot_hold(false, false);
-        emuenv.renderer->paused = renderer_was_paused;
+        // Apply current pause reasons before the threads are let go.
+        set_capture_running(false);
         kernel.snapshot_active = false;
+        kernel.set_snapshot_hold(false, false);
     }
     ~Release() {
         resume();
@@ -444,7 +442,7 @@ bool busy() {
     return saving.load();
 }
 
-Result save(EmuEnvState &emuenv, const fs::path &path, const std::string &build) {
+Result save(EmuEnvState &emuenv, const fs::path &path, const std::string &build, const std::function<void(bool)> &set_capture_running) {
     bool expected = false;
     if (!saving.compare_exchange_strong(expected, true))
         return fail("a state is already being saved");
@@ -452,15 +450,14 @@ Result save(EmuEnvState &emuenv, const fs::path &path, const std::string &build)
     KernelState &kernel = emuenv.kernel;
     MemState &mem = emuenv.mem;
     const auto started = Clock::now();
-    Release release{ emuenv, kernel.is_threads_paused(), emuenv.renderer->paused.load() };
+    Release release{ emuenv, set_capture_running };
 
     // The screen as it is, for the slot's picture
     uint32_t frame_w = 0, frame_h = 0;
     std::vector<uint32_t> frame = emuenv.renderer->dump_frame(emuenv.display, frame_w, frame_h);
 
     // A paused game (the game menu is open) runs on until the end of its scene
-    emuenv.renderer->paused = false;
-    kernel.set_threads_paused(false);
+    set_capture_running(true);
 
     // Up to a few tries: a try that lands while a frame is being handed over lets the game run on
     // for a moment and tries again, instead of failing
@@ -469,9 +466,9 @@ Result save(EmuEnvState &emuenv, const fs::path &path, const std::string &build)
     bool captured = false;
     for (int attempt = 1; attempt <= TRIES && !captured; attempt++) {
         if (attempt > 1) {
+            kernel.snapshot_boundary_armed = false;
             kernel.snapshot_active = false;
             kernel.set_snapshot_hold(false, false);
-            kernel.snapshot_boundary_armed = false;
             std::this_thread::sleep_for(std::chrono::milliseconds(50 * attempt));
         }
 
@@ -493,8 +490,14 @@ Result save(EmuEnvState &emuenv, const fs::path &path, const std::string &build)
             continue;
         }
 
-        // 4. The GPU finishes what it was given
-        renderer::finish(*emuenv.renderer, nullptr);
+        kernel.snapshot_boundary_armed = false;
+
+        // 4. The GPU finishes what it was given. If presentation is suspended, let
+        // the game go again instead of leaving it waiting on an unreachable command.
+        if (!renderer::finish_for_snapshot(*emuenv.renderer)) {
+            LOG_WARN("Save state: the renderer did not finish its queued work");
+            return fail("The renderer was busy right now. Try saving again in a moment.");
+        }
 
         // 5. Nothing moves while the state is written: no vblank either, so no wait ends meanwhile
         kernel.snapshot_active = true;
