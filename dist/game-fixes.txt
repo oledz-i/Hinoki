@@ -35,7 +35,7 @@ PCSG00167 memory-mapping=off | GPU memory mapping off: removes the spikes in the
 # stadiums show a plain blue sky, empty stands and black sideline players. It used to write a 16-bit surface
 # kept as RGBA8 at twice its size over game data (0xFF000A0C pointers, a freeze loading into a game); such
 # surfaces are no longer synced. surface-sync-safe: builds without that guard ignore it and keep surface sync off
-PCSE00084 memory-mapping=on native-buffer=on surface-sync=off surface-sync-safe=on high-accuracy=off async-shaders=on cpu-opt=on fast-cpu=off | Native buffer and surface sync: sky, crowd and sideline players drawn into textures show up; background shaders; high accuracy off
+PCSE00084 surface-sync=off surface-sync-safe=on high-accuracy=off async-shaders=on cpu-opt=on fast-cpu=off | Surface sync for stadium textures; background shaders; high accuracy off
 
 # LittleBigPlanet: device lost at boot with memory mapping + double buffer; Sackboy invisible with mapping off.
 # Same recipe as Madden (GPU-skinned characters): mapping with native buffer and surface sync
