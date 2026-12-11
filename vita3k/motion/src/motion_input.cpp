@@ -3,6 +3,9 @@
 // Refer to the license.txt file included
 
 #include <algorithm>
+#include <cmath>
+
+#include <util/state_stream.h>
 
 #include "motion/motion_input.h"
 
@@ -12,6 +15,49 @@ MotionInput::MotionInput() {
     SetDeadband(0.007f);
     ResetQuaternion();
     ResetRotations();
+}
+
+void MotionInput::save_snapshot(state::Writer &out) const {
+    for (const auto &v : { real_error, integral_error, derivative_error, quat.xyz, rotations, accel, gyro, gyro_bias }) {
+        out.f32(v.x);
+        out.f32(v.y);
+        out.f32(v.z);
+    }
+    for (const auto &v : { basic_orientation, basic_orientation_base }) {
+        out.f32(v.x);
+        out.f32(v.y);
+        out.f32(v.z);
+    }
+    for (float value : { quat.w, kp, ki, kd, gyro_deadband, angle_threshold, reset_counter })
+        out.f32(value);
+    for (bool value : { reset_enabled, bias_enabled, deadband_enabled, tilt_correction_enabled, only_accelerometer })
+        out.b(value);
+}
+
+bool MotionInput::load_snapshot(state::Reader &in) {
+    const auto finite_value = [&] {
+        const float value = in.f32();
+        if (!std::isfinite(value))
+            in.fail("the state has invalid motion data");
+        return value;
+    };
+    for (auto *v : { &real_error, &integral_error, &derivative_error, &quat.xyz, &rotations, &accel, &gyro, &gyro_bias })
+        *v = { finite_value(), finite_value(), finite_value() };
+    for (auto *v : { &basic_orientation, &basic_orientation_base })
+        *v = { finite_value(), finite_value(), finite_value() };
+    for (auto *value : { &quat.w, &kp, &ki, &kd, &gyro_deadband, &angle_threshold, &reset_counter })
+        *value = finite_value();
+    for (auto *value : { &reset_enabled, &bias_enabled, &deadband_enabled, &tilt_correction_enabled, &only_accelerometer })
+        *value = in.b();
+
+    const float norm = quat.xyz.Length2() + quat.w * quat.w;
+    if (norm < 0.5f || norm > 1.5f || gyro_deadband < 0.0f || gyro_deadband > GyroMaxValue
+        || angle_threshold < 0.0f || angle_threshold > 45.0f)
+        in.fail("the state has invalid motion calibration");
+    if (!in.ok())
+        return false;
+    SetDeadband(gyro_deadband);
+    return true;
 }
 
 void MotionInput::SetPID(SceFloat new_kp, SceFloat new_ki, SceFloat new_kd) {

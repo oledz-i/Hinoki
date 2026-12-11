@@ -65,7 +65,7 @@ struct CtrlState {
     ControllerList controllers;
     int controllers_num = 0;
     float analog_multiplier = 1.0f;
-    bool has_motion_support = false;
+    std::atomic<bool> has_motion_support{ false };
     bool free_ports[SCE_CTRL_MAX_WIRELESS_NUM] = { true, true, true, true };
     SceCtrlPadInputMode input_mode = SCE_CTRL_MODE_DIGITAL;
     SceCtrlPadInputMode input_mode_ext = SCE_CTRL_MODE_DIGITAL;

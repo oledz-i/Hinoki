@@ -22,11 +22,18 @@
 #include <ctrl/state.h>
 
 #include <util/log.h>
+#include <util/state_stream.h>
 
 #include <SDL3/SDL_gamepad.h>
+#include <SDL3/SDL_timer.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <numbers>
 
 void set_display_rotation(MotionState &state, int rotation) {
+    const std::lock_guard lock(state.mutex);
     state.device_native_rotation = static_cast<DeviceRotation>(rotation);
 }
 
@@ -85,6 +92,7 @@ void MotionState::init() {
 }
 
 void MotionState::clear_device_motion_support() {
+    const std::lock_guard lock(mutex);
     stop_sensor_sampling();
     has_device_motion_support = false;
     device_accel_id = 0;
@@ -92,7 +100,8 @@ void MotionState::clear_device_motion_support() {
 }
 
 void MotionState::refresh_device_motion_support() {
-    clear_device_motion_support();
+    const std::lock_guard lock(mutex);
+    stop_sensor_sampling();
     detect_device_motion_support(*this);
 
     if (has_device_motion_support)
@@ -101,12 +110,18 @@ void MotionState::refresh_device_motion_support() {
 
 void MotionState::stop_sensor_sampling() {
     is_sampling = false;
+    resume_legacy_sampling = false;
     device_accel.reset();
     device_gyro.reset();
 }
 
 void MotionState::start_sensor_sampling() {
     is_sampling = true;
+    resume_legacy_sampling = false;
+    last_gyro_timestamp = 0;
+    last_accel_timestamp = 0;
+    last_updated_gyro_timestamp = 0;
+    last_updated_accel_timestamp = 0;
     if (!has_device_motion_support)
         return;
 
@@ -126,19 +141,74 @@ void MotionState::start_sensor_sampling() {
         return true;
     };
 
-    if (!open_sensor(device_accel, device_accel_id, "accelerometer") || !open_sensor(device_gyro, device_gyro_id, "gyroscope"))
-        clear_device_motion_support();
+    if (!open_sensor(device_accel, device_accel_id, "accelerometer") || !open_sensor(device_gyro, device_gyro_id, "gyroscope")) {
+        device_accel.reset();
+        device_gyro.reset();
+        has_device_motion_support = false;
+    }
+}
+
+bool MotionState::ensure_sensor_sampling() {
+    if (resume_legacy_sampling) {
+        start_sensor_sampling();
+        LOG_INFO("Save state: resumed motion sampling on the first sensor read from an older save");
+    }
+    return is_sampling;
+}
+
+uint64_t MotionState::fallback_timestamp() {
+    sample_timestamp = std::max(sample_timestamp + 1, SDL_GetTicksNS() / 1000);
+    return sample_timestamp;
 }
 
 void MotionState::reset_runtime() {
+    const std::lock_guard lock(mutex);
     stop_sensor_sampling();
-    motion_data.ResetQuaternion();
-    motion_data.ResetRotations();
+    motion_data = MotionInput{};
+    sample_timestamp = 0;
     last_counter = 0;
     last_gyro_timestamp = 0;
     last_accel_timestamp = 0;
     last_updated_gyro_timestamp = 0;
     last_updated_accel_timestamp = 0;
+}
+
+void MotionState::save_snapshot(state::Writer &out) {
+    const std::lock_guard lock(mutex);
+    const uint8_t sampling = resume_legacy_sampling ? 2 : is_sampling ? 1
+                                                                      : 0;
+    out.u8(sampling);
+    out.u32(last_counter);
+    out.u64(sample_timestamp);
+    motion_data.save_snapshot(out);
+}
+
+bool MotionState::load_snapshot(state::Reader &in) {
+    const uint8_t sampling = in.u8();
+    const auto counter = in.u32();
+    const auto timestamp = in.u64();
+    MotionInput input;
+    if (sampling > 2 || timestamp > std::numeric_limits<uint64_t>::max() / 2)
+        in.fail("the state has invalid motion sampling data");
+    if (!input.load_snapshot(in))
+        return false;
+
+    const std::lock_guard lock(mutex);
+    stop_sensor_sampling();
+    motion_data = input;
+    last_counter = counter;
+    sample_timestamp = timestamp;
+    if (sampling == 1)
+        start_sensor_sampling();
+    resume_legacy_sampling = sampling == 2;
+    return true;
+}
+
+void MotionState::load_legacy_snapshot(uint64_t vblank_count) {
+    const std::lock_guard lock(mutex);
+    // Older saves omit the sensor's counter. Its vblank clock supplies a usable estimate.
+    last_counter = static_cast<uint32_t>(vblank_count);
+    resume_legacy_sampling = true;
 }
 
 SceFVector3 get_acceleration(const MotionState &state) {
@@ -209,6 +279,7 @@ constexpr uint64_t to_microseconds(uint64_t ns) {
 
 template <typename SensorEvent>
 static void handle_motion_event(EmuEnvState &emuenv, int32_t sensor_type, const SensorEvent &sensor) {
+    const std::lock_guard lock(emuenv.motion.mutex);
     if (!emuenv.motion.is_sampling)
         return;
 
@@ -239,11 +310,11 @@ static void handle_motion_event(EmuEnvState &emuenv, int32_t sensor_type, const 
         return data;
     };
 
-    const uint64_t sensor_timestamp = (sensor.sensor_timestamp > 0)
-        ? to_microseconds(sensor.sensor_timestamp) // convert ns -> us
-        : std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const uint64_t sensor_timestamp = to_microseconds(sensor.sensor_timestamp ? sensor.sensor_timestamp : sensor.timestamp);
 
     auto sensor_data = get_processed_sensor_data();
+    if (!std::isfinite(sensor_data.x) || !std::isfinite(sensor_data.y) || !std::isfinite(sensor_data.z))
+        return;
 
     if (sensor_type == SDL_SENSOR_ACCEL) {
         sensor_data /= -SDL_STANDARD_GRAVITY;
@@ -265,18 +336,32 @@ void handle_motion_event(EmuEnvState &emuenv, int32_t sensor_type, const SDL_Gam
 }
 
 void refresh_motion(MotionState &state, CtrlState &ctrl_state) {
+    const std::lock_guard lock(state.mutex);
     if (!state.is_sampling)
         return;
 
     if (!ctrl_state.has_motion_support && !state.has_device_motion_support)
         return;
 
-    state.motion_data.UpdateOrientation(state.last_updated_accel_timestamp - state.last_accel_timestamp);
-    state.motion_data.UpdateBasicOrientation();
-    state.motion_data.UpdateRotation(state.last_updated_gyro_timestamp - state.last_gyro_timestamp);
-
-    state.last_accel_timestamp = state.last_updated_accel_timestamp;
-    state.last_gyro_timestamp = state.last_updated_gyro_timestamp;
+    const auto advance = [](uint64_t next, uint64_t &previous) {
+        const uint64_t delta = previous && next > previous ? next - previous : 0;
+        previous = next;
+        return delta;
+    };
+    if (state.last_updated_accel_timestamp != state.last_accel_timestamp) {
+        const uint64_t elapsed = advance(state.last_updated_accel_timestamp, state.last_accel_timestamp);
+        state.sample_timestamp = state.sample_timestamp
+            ? state.sample_timestamp + std::clamp<uint64_t>(elapsed, 1, 100000)
+            : state.last_accel_timestamp;
+        if (elapsed > 0)
+            state.motion_data.UpdateOrientation(elapsed);
+        state.motion_data.UpdateBasicOrientation();
+    }
+    if (state.last_updated_gyro_timestamp != state.last_gyro_timestamp) {
+        const uint64_t elapsed = advance(state.last_updated_gyro_timestamp, state.last_gyro_timestamp);
+        if (elapsed > 0)
+            state.motion_data.UpdateRotation(elapsed);
+    }
 
     state.last_counter++;
 }

@@ -8,6 +8,11 @@
 #include "util/types.h"
 #include "util/vector_math.h"
 
+namespace state {
+class Reader;
+class Writer;
+} // namespace state
+
 class MotionInput {
 public:
     static constexpr float GyroMaxValue = 5.0f;
@@ -39,6 +44,9 @@ public:
     void UpdateRotation(SceULong64 elapsed_time);
     void UpdateOrientation(SceULong64 elapsed_time);
     void UpdateBasicOrientation();
+
+    void save_snapshot(state::Writer &out) const;
+    bool load_snapshot(state::Reader &in);
 
     [[nodiscard]] Util::Quaternion<SceFloat> GetOrientation() const;
     [[nodiscard]] Util::Vec3f GetAcceleration() const;

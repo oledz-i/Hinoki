@@ -45,6 +45,7 @@
 #include <kernel/state.h>
 #include <kernel/thread/thread_state.h>
 #include <mem/functions.h>
+#include <motion/functions.h>
 #include <renderer/vulkan/device_lost.h>
 #include <sdl-frontend/session.h>
 #include <util/address_space.h>
@@ -612,7 +613,7 @@ int main(int argc, char *argv[]) {
 
         // On-screen touch controls: a virtual gamepad plus an overlay on the game window
         const sdl_frontend::Hooks hooks{
-            .on_window = [](SDL_Window *window) {
+            .on_window = [emuenv](SDL_Window *window) {
                 // (the UIWindow of the game window that is up, for retire_sdl_window when it goes)
                 static void *game_ui_window = nullptr;
                 if (window) {
@@ -621,6 +622,10 @@ int main(int argc, char *argv[]) {
                     void *ui_window = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, nullptr);
                     game_ui_window = ui_window;
                     v3k_controls_attach(ui_window);
+                    // Start restored motion with the live screen axes, before guest input resumes.
+                    const int rotation = ios::interface_rotation();
+                    if (rotation >= 0)
+                        set_display_rotation(emuenv->motion, rotation);
                     ios::set_screen_always_on(true);
                 } else {
                     ios::set_screen_always_on(false);

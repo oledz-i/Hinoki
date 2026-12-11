@@ -22,23 +22,28 @@
 #include <motion/motion.h>
 
 #include <util/tracy.h>
+
+#include <cmath>
+
 TRACY_MODULE_NAME(SceMotion);
 
 EXPORT(SceFloat, sceMotionGetAngleThreshold) {
     TRACY_FUNC(sceMotionGetAngleThreshold);
+    const std::lock_guard lock(emuenv.motion.mutex);
     return get_angle_threshold(emuenv.motion);
 }
 
 EXPORT(int, sceMotionGetBasicOrientation, SceFVector3 *basicOrientation) {
     TRACY_FUNC(sceMotionGetBasicOrientation, basicOrientation);
-    if (!emuenv.motion.is_sampling) {
+    const std::lock_guard lock(emuenv.motion.mutex);
+    if (!emuenv.motion.is_sampling && !emuenv.motion.resume_legacy_sampling)
         return SCE_MOTION_ERROR_NOT_SAMPLING;
-    }
     if (basicOrientation == nullptr) {
         return RET_ERROR(SCE_MOTION_ERROR_NULL_PARAMETER);
     }
 
-    std::lock_guard<std::mutex> guard(emuenv.motion.mutex);
+    if (!emuenv.motion.ensure_sensor_sampling())
+        return SCE_MOTION_ERROR_NOT_SAMPLING;
 
     *basicOrientation = get_basic_orientation(emuenv.motion);
 
@@ -47,6 +52,7 @@ EXPORT(int, sceMotionGetBasicOrientation, SceFVector3 *basicOrientation) {
 
 EXPORT(SceBool, sceMotionGetDeadband) {
     TRACY_FUNC(sceMotionGetDeadband);
+    const std::lock_guard lock(emuenv.motion.mutex);
     return get_deadband(emuenv.motion);
 }
 
@@ -62,6 +68,7 @@ EXPORT(int, sceMotionGetDeviceLocation, SceMotionDeviceLocation *devLocation) {
 
 EXPORT(SceBool, sceMotionGetGyroBiasCorrection) {
     TRACY_FUNC(sceMotionGetGyroBiasCorrection);
+    const std::lock_guard lock(emuenv.motion.mutex);
     return get_gyro_bias_correction(emuenv.motion);
 }
 
@@ -72,9 +79,9 @@ EXPORT(SceBool, sceMotionGetMagnetometerState) {
 
 EXPORT(int, sceMotionGetSensorState, SceMotionSensorState *sensorState, int numRecords) {
     TRACY_FUNC(sceMotionGetSensorState, sensorState, numRecords);
-    if (!emuenv.motion.is_sampling) {
+    const std::lock_guard lock(emuenv.motion.mutex);
+    if (!emuenv.motion.is_sampling && !emuenv.motion.resume_legacy_sampling)
         return SCE_MOTION_ERROR_NOT_SAMPLING;
-    }
     if (numRecords >= SCE_MOTION_MAX_NUM_STATES) {
         return SCE_MOTION_ERROR_OUT_OF_BOUNDS;
     }
@@ -82,12 +89,14 @@ EXPORT(int, sceMotionGetSensorState, SceMotionSensorState *sensorState, int numR
         return RET_ERROR(SCE_MOTION_ERROR_NULL_PARAMETER);
     }
 
+    if (!emuenv.motion.ensure_sensor_sampling())
+        return SCE_MOTION_ERROR_NOT_SAMPLING;
+
     if ((emuenv.ctrl.has_motion_support || emuenv.motion.has_device_motion_support) && !emuenv.cfg.disable_motion) {
-        std::lock_guard<std::mutex> guard(emuenv.motion.mutex);
         sensorState->accelerometer = get_acceleration(emuenv.motion);
         sensorState->gyro = get_gyroscope(emuenv.motion);
 
-        sensorState->timestamp = emuenv.motion.last_accel_timestamp;
+        sensorState->timestamp = emuenv.motion.sample_timestamp;
         sensorState->counter = emuenv.motion.last_counter;
         sensorState->hostTimestamp = sensorState->timestamp;
         sensorState->dataInfo = 0;
@@ -96,8 +105,7 @@ EXPORT(int, sceMotionGetSensorState, SceMotionSensorState *sensorState, int numR
         memset(sensorState, 0, sizeof(*sensorState));
         sensorState->accelerometer.z = -1.0;
 
-        std::chrono::time_point<std::chrono::steady_clock> ts = std::chrono::steady_clock::now();
-        uint64_t timestamp = std::chrono::duration_cast<std::chrono::microseconds>(ts.time_since_epoch()).count();
+        const uint64_t timestamp = emuenv.motion.fallback_timestamp();
         sensorState->timestamp = timestamp;
         sensorState->hostTimestamp = timestamp;
 
@@ -112,16 +120,18 @@ EXPORT(int, sceMotionGetSensorState, SceMotionSensorState *sensorState, int numR
 
 EXPORT(int, sceMotionGetState, SceMotionState *motionState) {
     TRACY_FUNC(sceMotionGetState, motionState);
-    if (!emuenv.motion.is_sampling) {
+    const std::lock_guard lock(emuenv.motion.mutex);
+    if (!emuenv.motion.is_sampling && !emuenv.motion.resume_legacy_sampling)
         return SCE_MOTION_ERROR_NOT_SAMPLING;
-    }
     if (motionState == nullptr) {
         return RET_ERROR(SCE_MOTION_ERROR_NULL_PARAMETER);
     }
 
+    if (!emuenv.motion.ensure_sensor_sampling())
+        return SCE_MOTION_ERROR_NOT_SAMPLING;
+
     if ((emuenv.ctrl.has_motion_support || emuenv.motion.has_device_motion_support) && !emuenv.cfg.disable_motion) {
-        std::lock_guard<std::mutex> guard(emuenv.motion.mutex);
-        motionState->timestamp = emuenv.motion.last_accel_timestamp;
+        motionState->timestamp = emuenv.motion.sample_timestamp;
 
         motionState->acceleration = get_acceleration(emuenv.motion);
         motionState->angularVelocity = get_gyroscope(emuenv.motion);
@@ -144,8 +154,7 @@ EXPORT(int, sceMotionGetState, SceMotionState *motionState) {
         // put some default values
         memset(motionState, 0, sizeof(SceMotionState));
 
-        std::chrono::time_point<std::chrono::steady_clock> ts = std::chrono::steady_clock::now();
-        uint64_t timestamp = std::chrono::duration_cast<std::chrono::microseconds>(ts.time_since_epoch()).count();
+        const uint64_t timestamp = emuenv.motion.fallback_timestamp();
         motionState->timestamp = timestamp;
         motionState->hostTimestamp = timestamp;
 
@@ -174,6 +183,7 @@ EXPORT(int, sceMotionGetStateInternal) {
 
 EXPORT(SceBool, sceMotionGetTiltCorrection) {
     TRACY_FUNC(sceMotionGetTiltCorrection);
+    const std::lock_guard lock(emuenv.motion.mutex);
     return get_tilt_correction(emuenv.motion);
 }
 
@@ -212,6 +222,8 @@ EXPORT(int, sceMotionResetExt) {
 
 EXPORT(int, sceMotionRotateYaw, const float radians) {
     TRACY_FUNC(sceMotionRotateYaw, radians);
+    if (!std::isfinite(radians))
+        return SCE_MOTION_ERROR_INVALID_ARG;
     std::lock_guard<std::mutex> guard(emuenv.motion.mutex);
     emuenv.motion.motion_data.RotateYaw(radians);
     return SCE_MOTION_OK;
@@ -223,12 +235,14 @@ EXPORT(int, sceMotionSetAngleThreshold, SceFloat angle) {
         return SCE_MOTION_ERROR_ANGLE_OUT_OF_RANGE;
     }
 
+    const std::lock_guard lock(emuenv.motion.mutex);
     set_angle_threshold(emuenv.motion, angle);
     return SCE_MOTION_OK;
 }
 
 EXPORT(int, sceMotionSetDeadband, SceBool setValue) {
     TRACY_FUNC(sceMotionSetDeadband, setValue);
+    const std::lock_guard lock(emuenv.motion.mutex);
     set_deadband(emuenv.motion, setValue);
 
     return SCE_MOTION_OK;
@@ -241,6 +255,7 @@ EXPORT(int, sceMotionSetDeadbandExt) {
 
 EXPORT(int, sceMotionSetGyroBiasCorrection, SceBool setValue) {
     TRACY_FUNC(sceMotionSetGyroBiasCorrection, setValue);
+    const std::lock_guard lock(emuenv.motion.mutex);
     set_gyro_bias_correction(emuenv.motion, setValue);
 
     return SCE_MOTION_OK;
@@ -248,6 +263,7 @@ EXPORT(int, sceMotionSetGyroBiasCorrection, SceBool setValue) {
 
 EXPORT(int, sceMotionSetTiltCorrection, SceBool setValue) {
     TRACY_FUNC(sceMotionSetTiltCorrection, setValue);
+    const std::lock_guard lock(emuenv.motion.mutex);
     set_tilt_correction(emuenv.motion, setValue);
 
     return SCE_MOTION_OK;
@@ -260,6 +276,7 @@ EXPORT(int, sceMotionSetTiltCorrectionExt) {
 
 EXPORT(int, sceMotionStartSampling) {
     TRACY_FUNC(sceMotionStartSampling);
+    const std::lock_guard lock(emuenv.motion.mutex);
     if (emuenv.motion.is_sampling) {
         return SCE_MOTION_ERROR_ALREADY_SAMPLING;
     }
@@ -275,6 +292,8 @@ EXPORT(int, sceMotionStartSamplingExt) {
 
 EXPORT(int, sceMotionStopSampling) {
     TRACY_FUNC(sceMotionStopSampling);
+    const std::lock_guard lock(emuenv.motion.mutex);
+    emuenv.motion.resume_legacy_sampling = false;
     if (!emuenv.motion.is_sampling) {
         return SCE_MOTION_ERROR_NOT_SAMPLING;
     }

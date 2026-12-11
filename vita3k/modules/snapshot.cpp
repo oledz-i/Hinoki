@@ -42,7 +42,7 @@ namespace modules_snapshot {
 
 namespace {
 
-constexpr uint32_t MODULES_SNAPSHOT_VERSION = 4;
+constexpr uint32_t MODULES_SNAPSHOT_VERSION = 5;
 
 void save_audio(EmuEnvState &emuenv, state::Writer &out) {
     AudioState &audio = emuenv.audio;
@@ -148,9 +148,12 @@ void save_input(EmuEnvState &emuenv, state::Writer &out) {
         out.u32(static_cast<uint32_t>(mode));
     for (const uint64_t vcount : touch.last_vcount)
         out.u64(vcount);
+    for (const bool enabled : touch.force_touch_enabled)
+        out.b(enabled);
+    emuenv.motion.save_snapshot(out);
 }
 
-bool load_input(EmuEnvState &emuenv, state::Reader &in) {
+bool load_input(EmuEnvState &emuenv, state::Reader &in, bool has_motion_and_pressure) {
     CtrlState &ctrl = emuenv.ctrl;
     {
         const std::lock_guard<std::mutex> lock(ctrl.mutex);
@@ -164,7 +167,15 @@ bool load_input(EmuEnvState &emuenv, state::Reader &in) {
         mode = static_cast<SceTouchSamplingState>(in.u32());
     for (uint64_t &vcount : touch.last_vcount)
         vcount = in.u64();
-    return in.ok();
+    if (!in.ok())
+        return false;
+    if (!has_motion_and_pressure) {
+        emuenv.motion.load_legacy_snapshot(emuenv.display.vblank_count.load());
+        return true;
+    }
+    for (bool &enabled : touch.force_touch_enabled)
+        enabled = in.b();
+    return emuenv.motion.load_snapshot(in);
 }
 
 // An offline title can leave UDP sockets and epoll handles open for its entire session.
@@ -404,7 +415,7 @@ bool modules_load(EmuEnvState &emuenv, state::Reader &in) {
         && io_snapshot_load(emuenv.io, in, section->version >= 3)
         && load_audio(emuenv, in)
         && load_display(emuenv, in)
-        && load_input(emuenv, in)
+        && load_input(emuenv, in, section->version >= 5)
         && load_net(emuenv, in, section->version >= 4)
         && ngs::load_snapshot(emuenv.ngs, emuenv.mem, in, emuenv.cfg.current_config.ngs_enable);
     return ok && in.finish_section(*section);

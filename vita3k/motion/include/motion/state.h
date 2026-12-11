@@ -42,6 +42,8 @@ struct MotionState {
     std::mutex mutex;
     MotionInput motion_data;
     uint32_t last_counter = 0;
+    // Guest timeline is independent of hardware timestamps after a restore or device change.
+    uint64_t sample_timestamp = 0;
     uint64_t last_gyro_timestamp = 0;
     uint64_t last_accel_timestamp = 0;
     DeviceRotation device_native_rotation = ROTATION_0;
@@ -54,11 +56,18 @@ struct MotionState {
 
     bool has_device_motion_support = false;
     bool is_sampling = false;
+    bool resume_legacy_sampling = false;
 
     void init();
     void clear_device_motion_support();
     void refresh_device_motion_support();
+    // The caller holds mutex for sampling and guest reads.
     void stop_sensor_sampling();
     void start_sensor_sampling();
+    bool ensure_sensor_sampling();
+    uint64_t fallback_timestamp();
     void reset_runtime();
+    void save_snapshot(state::Writer &out);
+    bool load_snapshot(state::Reader &in);
+    void load_legacy_snapshot(uint64_t vblank_count);
 };
