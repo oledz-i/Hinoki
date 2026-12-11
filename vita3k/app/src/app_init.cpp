@@ -268,7 +268,7 @@ PCSF00243 memory-mapping=on native-buffer=off surface-sync=off high-accuracy=off
 PCSF00403 memory-mapping=on native-buffer=off surface-sync=off high-accuracy=off fps-hack=on cpu-opt=on | Double-buffer memory mapping with surface sync and high accuracy off: about twice the frame rate in testing
 PCSD00071 memory-mapping=on native-buffer=off surface-sync=off high-accuracy=off fps-hack=on cpu-opt=on | Double-buffer memory mapping with surface sync and high accuracy off: about twice the frame rate in testing
 PCSC00045 memory-mapping=on native-buffer=off surface-sync=off high-accuracy=off fps-hack=on cpu-opt=on | Double-buffer memory mapping with surface sync and high accuracy off: about twice the frame rate in testing
-PCSE00084 memory-mapping=on native-buffer=on surface-sync=off surface-sync-safe=on high-accuracy=off async-shaders=on cpu-opt=on fast-cpu=off | Native buffer and surface sync: sky, crowd and sideline players drawn into textures show up; background shaders; high accuracy off
+PCSE00084 surface-sync=off surface-sync-safe=on high-accuracy=off async-shaders=on cpu-opt=on fast-cpu=off | Surface sync for stadium textures; background shaders; high accuracy off
 )";
 #endif
 
@@ -298,11 +298,18 @@ bool find_game_fix(const fs::path &file, const std::string &title_id, GameFix &f
             continue;
         fix = {};
         fix.note = note;
+        if (title_id == "PCSE00084" && fix.note.starts_with("Native buffer and surface sync"))
+            fix.note = "Surface sync for stadium textures; background shaders; high accuracy off";
         std::string token;
         while (tokens >> token) {
             const auto eq = token.find('=');
-            if (eq != std::string::npos && eq > 0)
-                fix.settings.emplace_back(token.substr(0, eq), token.substr(eq + 1));
+            if (eq == std::string::npos || eq == 0)
+                continue;
+            const auto key = token.substr(0, eq);
+            // Cached Madden fixes used to replace the selected GPU memory mode.
+            if (title_id == "PCSE00084" && (key == "memory-mapping" || key == "native-buffer"))
+                continue;
+            fix.settings.emplace_back(key, token.substr(eq + 1));
         }
         return true;
     }
@@ -380,21 +387,14 @@ static void apply_builtin_game_fixes(EmuEnvState &emuenv, const std::string &app
         cc.memory_mapping = "disabled";
         LOG_INFO("Game fix for {}: GPU memory mapping off (fixes the vertex spikes)", app_path);
     }
-    // Madden NFL 13: players are skinned on the GPU; without memory mapping that data never reaches
-    // the draws, so faces break up and bodies go missing. Surface sync stays off: with it the game
-    // crashed at boot (iPhone 16 Pro, memory access outside guest memory), and the field went black.
-    // Shaders compile in the background: compiled before drawing, the GPU hung right after boot
-    // (the whole phone froze for 5 seconds, then device lost). The shader cache fills in the players
-    // after the first match.
-    // Owner's tests (Nov 2026): with Native buffer (page-table mapping) surface sync boots and runs;
-    // surface sync is what brings back images the game draws itself (stadium screens).
+    // Madden NFL 13 uses surface sync for stadium textures. Compiling shaders before
+    // drawing caused a GPU hang during startup on iOS.
     if (app_path == "PCSE00084") {
-        cc.memory_mapping = "page-table";
         cc.disable_surface_sync = false;
         cc.high_accuracy = false;
         cc.async_pipeline_compilation = true;
         cc.cpu_opt = true;
-        LOG_INFO("Game fix for {}: Native buffer, surface sync on, high accuracy off, shaders in the background", app_path);
+        LOG_INFO("Game fix for {}: surface sync on, high accuracy off, shaders in the background", app_path);
     }
 
     // The downloadable list (Settings › Game fixes) has the last word: fixes found after a release
@@ -428,15 +428,9 @@ static void apply_required_game_settings(EmuEnvState &emuenv, const std::string 
         cc.cpu_opt = true;
         LOG_WARN("{}: CPU optimisations stay on for this game (off, it runs at about 21 FPS)", app_path);
     }
-    // Madden NFL 13: the sky, the crowd and the sideline players are images the game draws itself and
-    // reads back; with surface sync off they come out plain blue, empty or black. Surface sync once
-    // wrote past 16-bit surfaces into game memory (corruption, freezes); this build skips those
-    // surfaces instead, and it needs Native buffer to boot. A per-game config that turned either off
-    // (from before the fix) left the owner's sideline players black, so both are kept on here.
-    if (app_path == "PCSE00084" && (cc.disable_surface_sync || cc.memory_mapping != "page-table")) {
-        LOG_WARN("{}: Native buffer and surface sync stay on for this game (were {}, surface sync {}): without them the sky, crowd and sideline players don't draw",
-            app_path, cc.memory_mapping, cc.disable_surface_sync ? "off" : "on");
-        cc.memory_mapping = "page-table";
+    // Keep the sky, crowd and sideline textures synced for this game.
+    if (app_path == "PCSE00084" && cc.disable_surface_sync) {
+        LOG_WARN("{}: surface sync stays on for the sky, crowd and sideline textures", app_path);
         cc.disable_surface_sync = false;
     }
 }
@@ -460,14 +454,6 @@ void set_current_config(EmuEnvState &emuenv, const std::string &app_path) {
     }
 #endif
     set_backend_renderer(emuenv, emuenv.cfg.current_config.backend_renderer);
-#if defined(VITA3K_PLATFORM_IOS) && defined(VITA3K_HAS_METAL)
-    if (emuenv.backend_renderer == renderer::Backend::Metal && app_path == "PCSE00084") {
-        // The title requires Native buffer mapping, which native Metal does not implement.
-        // Apply this at session setup so save-state relaunches use the same renderer.
-        emuenv.backend_renderer = renderer::Backend::Vulkan;
-        LOG_WARN("{}: using Vulkan for this session because the game requires Native buffer mapping", app_path);
-    }
-#endif
     emuenv.audio.set_global_volume(emuenv.cfg.current_config.audio_volume / 100.f);
     lang::set_locale(emuenv.cfg.current_config.sys_lang);
 }
