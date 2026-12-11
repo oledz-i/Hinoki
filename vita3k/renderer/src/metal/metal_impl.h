@@ -100,7 +100,7 @@ struct Allocation {
 // yet, a buffer of its own is made for the data.
 class TransientBuffers {
 public:
-    static constexpr uint64_t RING_SIZE = 128ull << 20;
+    static constexpr uint64_t RING_SIZE = 64ull << 20;
     static constexpr NSUInteger CHUNK_SIZE = 8u << 20;
 
     void init(id<MTLDevice> device);
@@ -120,6 +120,12 @@ private:
     // head of the last command buffer the GPU finished
     std::shared_ptr<std::atomic<uint64_t>> done = std::make_shared<std::atomic<uint64_t>>(0);
     // chunks made when the ring was full (given back with the next command buffer)
+    struct SpareChunks {
+        std::mutex mutex;
+        std::array<id<MTLBuffer>, 4> buffers{};
+        size_t count = 0;
+    };
+    std::shared_ptr<SpareChunks> spares;
     std::vector<id<MTLBuffer>> overflow;
     id<MTLBuffer> chunk = nil;
     uint64_t chunk_used = 0;

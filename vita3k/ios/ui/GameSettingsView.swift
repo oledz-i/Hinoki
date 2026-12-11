@@ -137,10 +137,18 @@ struct GamePerformanceProfilePicker: View {
             } label: {
                 Label("Performance lab", systemImage: "chart.bar.xaxis")
             }
+            NavigationLink {
+                SetupLibrary(app: app)
+            } label: {
+                Label("Game setups", systemImage: "square.stack.3d.up")
+            }
             Picker("Performance profile", selection: $profile) {
                 ForEach(GamePerformanceProfile.allCases) { item in
                     Text(item.title).tag(item)
                 }
+            }
+            .onAppear {
+                profile = GamePerformanceProfile(rawValue: UserDefaults.standard.string(forKey: GamePerformanceProfile.key(app)) ?? "") ?? .custom
             }
             .onValueChange(of: profile) { _, value in
                 UserDefaults.standard.set(value.rawValue, forKey: GamePerformanceProfile.key(app))
@@ -1308,5 +1316,196 @@ private struct SceneTrace: View {
         let thermal = ["Nominal", "Fair", "Serious", "Critical"]
         if thermal.indices.contains(point.thermal) { parts.append(thermal[point.thermal]) }
         return parts.joined(separator: " · ")
+    }
+}
+
+// A setup contains only allowlisted per-game preferences. No paths, saves or mod data.
+private struct GameSetup: Codable {
+    let format: Int
+    let game: String
+    let version: String
+    let is3DS: Bool
+    let profile: String
+    let settings: [String: String]
+    let controls: [String: String]
+    let buttons: [Int]?
+    let renderer: String
+    let target: UInt32
+    let generation: Bool
+    let continuous: Bool
+    let hud: Int
+
+    static let graphics: [String: Set<String>] = [
+        "graphics_api": ["2", "3"], "resolution_factor": Set((1...10).map { String($0) }),
+        "texture_filter": ["0", "1", "2", "3", "4", "5"],
+        "async_shader_compilation": ["0", "1"], "use_disk_shader_cache": ["0", "1"],
+        "shaders_accurate_mul": ["0", "1"], "custom_textures": ["0", "1"]
+    ]
+
+    @MainActor static func capture(_ app: GameApp) -> Self? {
+        let defaults = UserDefaults.standard
+        let id = app.titleId
+        var values: [String: String] = [:]
+        if app.is3DS {
+            for key in graphics.keys { values[key] = N3DSSettings.gameValue(key, for: id) }
+        } else {
+            guard let json = takeString(v3k_game_settings_json(id)),
+                  let s = try? JSONDecoder().decode(GameSettings.self, from: Data(json.utf8)) else { return nil }
+            if s.custom {
+                values = ["resolution-multiplier": String(s.resolutionMultiplier),
+                          "anisotropic-filtering": String(s.anisotropicFiltering),
+                          "screen-filter": s.screenFilter, "widescreen": String(s.widescreen),
+                          "stretch-display": String(s.stretchDisplay), "shader-cache": String(s.shaderCache),
+                          "async-shaders": String(s.asyncShaders), "v-sync": String(s.vSync)]
+            }
+        }
+        let result = Self(format: 1, game: id, version: app.version, is3DS: app.is3DS,
+                          profile: defaults.string(forKey: GamePerformanceProfile.key(app)) ?? "custom",
+                          settings: values, controls: app.is3DS ? N3DSControllerMapping.read(id) : [:],
+                          buttons: app.is3DS ? nil : (defaults.array(forKey: VitaButtonMapView.gameKey(id)) as? [Int]),
+                          renderer: app.is3DS ? "" : (defaults.string(forKey: Renderer.gameKey(id)) ?? ""),
+                          target: app.is3DS ? 0 : FrameGeneration.metalTarget(for: id),
+                          generation: !app.is3DS && FrameGeneration.isOn(for: id),
+                          continuous: !app.is3DS && FrameGeneration.isContinuous(for: id),
+                          hud: app.is3DS ? 0 : defaults.integer(forKey: "hinoki.hudMode.\(id)"))
+        return result.valid(for: app) ? result : nil
+    }
+
+    @MainActor func valid(for app: GameApp) -> Bool {
+        guard format == 1, !game.isEmpty, game == app.titleId, version == app.version,
+              is3DS == app.is3DS, GamePerformanceProfile(rawValue: profile) != nil else { return false }
+        if is3DS {
+            guard settings.allSatisfy({ Self.graphics[$0.key]?.contains($0.value) == true }) else { return false }
+            return controls.allSatisfy { key, value in
+                if ["swapSticks", "invertCircle", "invertCStick"].contains(key) { return value == "1" }
+                guard N3DSControllerMapping.Input(rawValue: key) != nil, let code = UInt32(value) else { return false }
+                return code == 0 || N3DSKey(rawValue: code) != nil
+            }
+        }
+        let keys: Set<String> = ["resolution-multiplier", "anisotropic-filtering", "screen-filter", "widescreen",
+                                 "stretch-display", "shader-cache", "async-shaders", "v-sync"]
+        guard settings.isEmpty || Set(settings.keys) == keys,
+              CommunityCompat.applicable(settings, for: app).count == settings.count,
+              ["", "metal", "vulkan"].contains(renderer), [0, 60, 90, 120].contains(target),
+              (0...2).contains(hud) else { return false }
+        if let buttons { return buttons.count == 15 && buttons.allSatisfy { (0...14).contains($0) } }
+        return true
+    }
+
+    @MainActor func apply(_ app: GameApp) -> Bool {
+        guard valid(for: app) else { return false }
+        let defaults = UserDefaults.standard
+        if is3DS {
+            for key in Self.graphics.keys {
+                v3k_n3ds_set_game_setting(game, key, settings[key] ?? "")
+                guard N3DSSettings.gameValue(key, for: game) == settings[key] else { return false }
+            }
+            defaults.set(controls, forKey: N3DSControllerMapping.key(game))
+        } else {
+            for (key, value) in CommunityCompat.applicable(settings, for: app) {
+                guard v3k_set_game_setting(game, key, value) else { return false }
+            }
+            defaults.set(buttons, forKey: VitaButtonMapView.gameKey(game))
+            defaults.set(renderer, forKey: Renderer.gameKey(game))
+            defaults.set(Int(target), forKey: "v3k.metalFGTarget.\(game)")
+            defaults.set(continuous, forKey: FrameGeneration.continuousKey(game))
+            defaults.set(generation, forKey: FrameGeneration.key(game))
+            defaults.set(hud, forKey: "hinoki.hudMode.\(game)")
+        }
+        defaults.set(profile, forKey: GamePerformanceProfile.key(app))
+        return true
+    }
+}
+
+private struct SetupLibrary: View {
+    let app: GameApp
+    @State private var message = ""
+    @State private var pending: GameSetup?
+    @State private var revision = 0
+    private var key: String { SceneRun.key(app.titleId, app.is3DS) + ".setup." }
+
+    var body: some View {
+        List {
+            Section {
+                Button("Copy current setup") {
+                    guard let data = capture() else { return }
+                    UIPasteboard.general.string = String(decoding: data, as: UTF8.self)
+                    message = "Copied setup for \(app.titleId)."
+                }
+                Button("Preview from clipboard") {
+                    guard let text = UIPasteboard.general.string, text.utf8.count <= 16384,
+                          let setup = decode(Data(text.utf8)) else {
+                        pending = nil
+                        message = "Choose a valid setup for this game, console and version."
+                        return
+                    }
+                    pending = setup
+                    message = ""
+                }
+                if !message.isEmpty { Text(message).font(.caption) }
+            } footer: {
+                Text("Transfer profiles, graphics overrides and physical controller mappings. Vita also includes frame generation and HUD protection. Global settings, saves and mods stay on your device.")
+            }
+            if let setup = pending {
+                Section {
+                    Text(setup.profile.capitalized)
+                    ForEach(setup.settings.keys.sorted(), id: \.self) { name in
+                        Text("\(name)  ·  \(setup.settings[name] ?? "")").font(.caption)
+                    }
+                    if !app.is3DS {
+                        Text(setup.renderer.isEmpty ? "Default renderer" : setup.renderer.capitalized)
+                        Text(setup.generation ? "Frame generation · \(setup.target == 0 ? "Auto" : String(setup.target))" : "Frame generation off")
+                    }
+                    Text("Replaces the game's controller mapping. Applies on the next launch.")
+                    Button("Apply and back up current setup") { install(setup) }
+                    Button("Cancel", role: .cancel) { pending = nil }
+                } header: { Text("Preview") }
+            }
+            ForEach(["A", "B", "Previous"], id: \.self) { slot in
+                Section {
+                    if let data = UserDefaults.standard.data(forKey: key + slot), let saved = decode(data) {
+                        Button("Preview \(slot)") { pending = saved; message = "" }
+                    }
+                    if slot != "Previous" {
+                        Button("Save current setup to \(slot)") {
+                            guard let data = capture() else { return }
+                            UserDefaults.standard.set(data, forKey: key + slot)
+                            message = "Saved to \(slot)."
+                            revision += 1
+                        }
+                    }
+                } header: { Text(slot) }
+            }.id(revision)
+        }
+        .navigationTitle("Game setups")
+    }
+
+    private func capture() -> Data? {
+        guard let current = GameSetup.capture(app), let data = try? JSONEncoder().encode(current) else {
+            message = "Unable to read this game's settings."
+            return nil
+        }
+        return data
+    }
+
+    private func decode(_ data: Data) -> GameSetup? {
+        guard let setup = try? JSONDecoder().decode(GameSetup.self, from: data), setup.valid(for: app) else { return nil }
+        return setup
+    }
+
+    private func install(_ setup: GameSetup) {
+        guard let data = capture(), let old = decode(data) else { return }
+        if !app.is3DS && old.settings.isEmpty != setup.settings.isEmpty {
+            message = "Match the Use settings for this game only switch first. This protects your other custom options."
+            return
+        }
+        UserDefaults.standard.set(data, forKey: key + "Previous")
+        if setup.apply(app) {
+            message = "Setup applied for the next launch."
+        } else {
+            message = old.apply(app) ? "Unable to apply. Restored the previous setup." : "Restore failed. Check the Previous slot."
+        }
+        pending = nil
+        revision += 1
     }
 }

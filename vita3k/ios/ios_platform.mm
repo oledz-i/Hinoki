@@ -40,6 +40,8 @@ extern "C" void v3k_log_ui(const char *message);
 #include <atomic>
 #include <utility>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <vector>
 #include <sys/sysctl.h>
@@ -73,9 +75,14 @@ extern "C" int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersiz
 namespace ios {
 
 void set_vita_high_refresh(bool enabled) {
+    // Only the native renderer has a per-game ceiling. Do not keep a 120 Hz
+    // display link alive to deliver a 60 Hz game on a ProMotion phone.
+    const char *backend = std::getenv("V3K_RENDERER");
+    const bool limited = backend && std::strcmp(backend, "metal") == 0
+        && presentation::metal_target_hz().load(std::memory_order_relaxed) == 60;
     dispatch_async(dispatch_get_main_queue(), ^{
         static CADisplayLink *link = nil;
-        if (!enabled) {
+        if (!enabled || limited) {
             [link invalidate];
             link = nil;
             presentation::refresh_hz().store(60, std::memory_order_relaxed);

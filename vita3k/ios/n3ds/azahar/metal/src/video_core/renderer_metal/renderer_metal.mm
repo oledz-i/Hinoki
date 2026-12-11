@@ -513,6 +513,7 @@ private:
     bool RenderPacedPlain(const Layout::FramebufferLayout& layout);
     /// The next frame generation picture the display link is not using (on screen or waiting).
     id<MTLTexture> NextFrameGenerationColor();
+    id<MTLTexture> AllocateFrameTexture(bool generated);
     /// Every 20th frame generation picture is checked against the game's own top screen: a picture
     /// that comes out black while the game's screen isn't counts a strike (fg_black_strikes).
     void ProbeFrameGenerationPicture(id<MTLTexture> picture, const Layout::FramebufferLayout& layout);
@@ -2063,26 +2064,22 @@ bool RendererMetal::PrepareFrameGenerationResources() {
         fg_sampler = [device newSamplerStateWithDescriptor:sampler];
     }
 
-    MTLTextureDescriptor* desc =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                           width:fg_layout_width
-                                                          height:fg_layout_height
-                                                       mipmapped:NO];
-    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    desc.storageMode = MTLStorageModePrivate;
-    for (u32 i = 0; i < FG_COLORS; i++) {
-        fg_color[i] = [device newTextureWithDescriptor:desc];
-        if (fg_color[i] == nil) {
+    // Most frames only need three real images and two interpolated ones.
+    // Keep the remaining slots available for a backed-up display queue.
+    fg_color = {};
+    fg_made = {};
+    for (u32 i = 0; i < 3; ++i) {
+        fg_color[i] = AllocateFrameTexture(false);
+        if (!fg_color[i]) {
+            fg_color = {};
             return false;
         }
     }
-    if (fg_metalfx) {
-        // MetalFX's interpolator writes the made frames itself.
-        desc.usage |= MTLTextureUsageShaderWrite;
-    }
-    for (u32 i = 0; i < FG_MADE; i++) {
-        fg_made[i] = [device newTextureWithDescriptor:desc];
-        if (fg_made[i] == nil) {
+    for (u32 i = 0; i < 2; ++i) {
+        fg_made[i] = AllocateFrameTexture(true);
+        if (!fg_made[i]) {
+            fg_color = {};
+            fg_made = {};
             return false;
         }
     }
@@ -2396,6 +2393,19 @@ bool RendererMetal::EncodeMetalFX(id<MTLCommandBuffer> buffer, id<MTLTexture> co
     return true;
 }
 
+id<MTLTexture> RendererMetal::AllocateFrameTexture(bool generated) {
+    MTLTextureDescriptor* desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                           width:fg_layout_width
+                                                          height:fg_layout_height
+                                                       mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    if (generated && fg_metalfx)
+        desc.usage |= MTLTextureUsageShaderWrite;
+    desc.storageMode = MTLStorageModePrivate;
+    return [instance.GetDevice() newTextureWithDescriptor:desc];
+}
+
 id<MTLTexture> RendererMetal::NextFrameGenerationColor() {
     // Picking the next one in turn drew over a picture the display link had not shown yet when
     // the frames came faster than the display took them (the same fix as the display sync path).
@@ -2408,6 +2418,8 @@ id<MTLTexture> RendererMetal::NextFrameGenerationColor() {
             continue;
         }
         const id<MTLTexture> candidate = fg_color[fg_color_index];
+        if (!candidate)
+            continue;
         if (!pacer) {
             if (!presentation_reads->Contains((__bridge const void*)candidate))
                 return candidate;
@@ -2416,6 +2428,13 @@ id<MTLTexture> RendererMetal::NextFrameGenerationColor() {
         std::scoped_lock lock{pacer->mutex};
         if (!pacer->Uses(candidate)) {
             return candidate;
+        }
+    }
+    for (u32 i = 0; i < FG_COLORS; ++i) {
+        if (!fg_color[i]) {
+            fg_color_index = i;
+            fg_color[i] = AllocateFrameTexture(false);
+            return fg_color[i];
         }
     }
     return nil;
@@ -2578,6 +2597,8 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         for (u32 step = 1; step <= FG_MADE; ++step) {
             const u32 index = (fg_made_index + step) % FG_MADE;
             id<MTLTexture> candidate = fg_made[index];
+            if (!candidate)
+                continue;
             if (fg_pacer) {
                 std::scoped_lock lock{fg_pacer->mutex};
                 if (fg_pacer->Uses(candidate))
@@ -2588,6 +2609,11 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             fg_made_index = index;
             make_between = true;
             break;
+        }
+        if (!make_between && !fg_made.back()) {
+            fg_made_index = FG_MADE - 1;
+            fg_made.back() = AllocateFrameTexture(true);
+            make_between = fg_made.back() != nil;
         }
     }
     const u32 source = fg_cur;
