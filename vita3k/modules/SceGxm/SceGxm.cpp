@@ -2438,6 +2438,9 @@ static int gxmDrawElementGeneral(EmuEnvState &emuenv, const char *export_name, c
         return RET_ERROR(SCE_GXM_ERROR_NULL_PROGRAM);
     }
 
+    if (indexCount == 0 || instanceCount == 0)
+        return 0;
+
     // vitaGL packs an unsigned base vertex offset into the lower 24 bits of the indexType parameter
     // (bits 25-32 remain the real SceGxmIndexFormat value).  The encoding is always non-negative.
     const int32_t base_vertex = static_cast<int32_t>(static_cast<uint32_t>(indexType) & 0x00FFFFFFu);
@@ -2551,6 +2554,8 @@ EXPORT(int, sceGxmDraw, SceGxmContext *context, SceGxmPrimitiveType primType, Sc
 
 EXPORT(int, sceGxmDrawInstanced, SceGxmContext *context, SceGxmPrimitiveType primType, SceGxmIndexFormat indexType, Ptr<const void> indexData, uint32_t indexCount, uint32_t indexWrap) {
     TRACY_FUNC(sceGxmDrawInstanced, context, primType, indexType, indexData, indexCount, indexWrap);
+    if (indexWrap == 0)
+        return RET_ERROR(SCE_GXM_ERROR_INVALID_VALUE);
     if (indexCount % indexWrap != 0) {
         LOG_WARN("Extra vertexes are requested to be drawn (ignored)");
     }
@@ -2572,8 +2577,22 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
         }
     }
 
-    if (!draw) {
+    if (!draw)
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
+    if (draw->vertex_count == 0 || draw->instance_count == 0)
+        return 0;
+    if (!draw->index_data)
+        return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
+
+    const bool short_indices = draw->index_format == SCE_GXM_INDEX_FORMAT_U16;
+    if (!short_indices && draw->index_format != SCE_GXM_INDEX_FORMAT_U32)
+        return RET_ERROR(SCE_GXM_ERROR_INVALID_VALUE);
+
+    // Metal reads the index array on the CPU to determine how much vertex data to upload.
+    if (!emuenv.renderer->features.enable_memory_mapping) {
+        const uint64_t index_size = short_indices ? sizeof(uint16_t) : sizeof(uint32_t);
+        if (!is_valid_addr_range_size(emuenv.mem, draw->index_data.address(), index_size * draw->vertex_count))
+            return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
     }
 
     SceGxmPrecomputedVertexState *vertex_state = context->state.precomputed_vertex_state.cast<SceGxmPrecomputedVertexState>().get(emuenv.mem);
@@ -2587,9 +2606,13 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
     const SceGxmFragmentProgram *fragment_program = fragment_program_gptr.get(emuenv.mem);
     const SceGxmVertexProgram *vertex_program = vertex_program_gptr.get(emuenv.mem);
 
-    if (!vertex_program || !fragment_program) {
+    if (!vertex_program || !fragment_program || !vertex_program->program || !fragment_program->program
+        || !vertex_program->renderer_data || !fragment_program->renderer_data)
         return RET_ERROR(SCE_GXM_ERROR_NULL_PROGRAM);
-    }
+
+    const auto stream_data = draw->stream_data.get(emuenv.mem);
+    if (!vertex_program->attributes.empty() && !stream_data)
+        return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
 
     renderer::set_program(*emuenv.renderer, context->renderer.get(), fragment_program_gptr, true);
     renderer::set_program(*emuenv.renderer, context->renderer.get(), vertex_program_gptr, false);
@@ -2609,10 +2632,10 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
 
     // Update vertex data. We should stores a copy of the data to pass it to GPU later, since another scene
     // may start to overwrite stuff when this scene is being processed in our queue (in case of OpenGL).
-    uint32_t max_index = 0;
+    size_t max_index = 0;
     if (!emuenv.renderer->features.enable_memory_mapping) {
         // we don't need to get the vertex buffer size with memory mapping
-        if (draw->index_format == SCE_GXM_INDEX_FORMAT_U16) {
+        if (short_indices) {
             const uint16_t *const data = draw->index_data.cast<const uint16_t>().get(emuenv.mem);
             max_index = *std::max_element(&data[0], &data[draw->vertex_count]);
         } else {
@@ -2656,7 +2679,6 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
         stream_used |= (1 << attribute.streamIndex);
     }
 
-    auto stream_data = draw->stream_data.get(emuenv.mem);
     // Copy and queue upload
     for (size_t stream_index = 0; stream_index < SCE_GXM_MAX_VERTEX_STREAMS; ++stream_index) {
         // Upload it
