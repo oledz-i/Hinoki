@@ -29,6 +29,7 @@
 #include <io/functions.h>
 #include <io/state.h>
 #include <kernel/state.h>
+#include <motion/state.h>
 #include <net/state.h>
 #include <ngs/snapshot.h>
 #include <ngs/state.h>
