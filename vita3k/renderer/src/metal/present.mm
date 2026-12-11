@@ -388,11 +388,35 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
         dispatch_semaphore_signal(semaphore);
         return;
     }
+    // Reserve a picture for the game before spending any queue space on generated frames.
+    const auto wait_start = std::chrono::steady_clock::now();
+    const long timed_out = dispatch_semaphore_wait(presenter.screens_free,
+        dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC));
+    presentation::counters().wait_ns.fetch_add(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_start).count(), std::memory_order_relaxed);
+    if (timed_out) {
+        dispatch_semaphore_signal(semaphore);
+        presentation::counters().skipped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    // Some games boot through short-lived software and render-target sizes. Show those frames
+    // directly and allow the expensive scaler and interpolation histories to follow a settled size.
+    if (source && (width != presenter.source_width || height != presenter.source_height)) {
+        presenter.source_width = width;
+        presenter.source_height = height;
+        presenter.source_frames = 0;
+        if (presenter.frame_gen)
+            presenter.frame_gen->reset();
+    }
+    if (source && new_source && presenter.source_frames < 3)
+        ++presenter.source_frames;
+    const bool source_settled = presenter.source_frames >= 3;
 
     const uint32_t out_w = static_cast<uint32_t>(std::lround(display.viewport_w));
     const uint32_t out_h = static_cast<uint32_t>(std::lround(display.viewport_h));
     const bool smooth = presenter.filter != "Nearest";
-    const bool metalfx = presenter.filter == "MetalFX";
+    const bool metalfx = source_settled && presenter.filter == "MetalFX";
 
     // Frame generation: in-between frames made from the last two, shown before this one
     std::array<id<MTLTexture>, MetalFrameGenerator::max_generated> between{};
@@ -404,7 +428,7 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     const bool dialog_visible = has_overlays && state.overlay_manager->get<overlay::common_dialog_overlay>() != nullptr;
     const bool generation_on = !dialog_visible && vulkan::frame_generation_enabled().load(std::memory_order_relaxed);
     const bool allowed = source_time != std::chrono::steady_clock::time_point{} && source_time > presenter.last_source_time;
-    if (source && generation_on && allowed && !presentation::low_latency().load(std::memory_order_relaxed)) {
+    if (source && source_settled && generation_on && allowed && !presentation::low_latency().load(std::memory_order_relaxed)) {
         if (!presenter.frame_gen)
             presenter.frame_gen = std::make_unique<MetalFrameGenerator>(impl);
         if (presenter.frame_gen->ready()) {
@@ -431,17 +455,12 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     };
     std::vector<PendingPresent> pending;
     const auto show = [&](id<MTLTexture> texture, uint32_t part_y, uint32_t part_w, uint32_t part_h, bool generated) {
-        const auto start = std::chrono::steady_clock::now();
-        // more than screen_count pictures waiting for the screen: the game is ahead of it
-        const long timed_out = dispatch_semaphore_wait(presenter.screens_free, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC));
-        presentation::counters().wait_ns.fetch_add(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count(), std::memory_order_relaxed);
-        if (timed_out) {
-            presentation::counters().skipped.fetch_add(1, std::memory_order_relaxed);
+        // An extra frame may wait briefly for room. The game already owns a reserved slot.
+        if (generated && dispatch_semaphore_wait(presenter.screens_free,
+                dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_MSEC)) != 0) {
             return false;
         }
         __strong id<MTLTexture> &screen = presenter.screens[presenter.next_screen];
-        presenter.next_screen = (presenter.next_screen + 1) % Presenter::screen_count;
         if (!screen || screen.width != static_cast<NSUInteger>(drawable_w) || screen.height != static_cast<NSUInteger>(drawable_h)) {
             MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:presenter.layer.pixelFormat
                                                                                                   width:drawable_w
@@ -456,6 +475,7 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
             presentation::counters().skipped.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
+        presenter.next_screen = (presenter.next_screen + 1) % Presenter::screen_count;
 
         id<MTLTexture> picture = texture;
         float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
@@ -507,7 +527,6 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
         pending.clear();
     };
 
-    bool drawable_unavailable = false;
     for (unsigned i = 0; i < slots; ++i) {
         if (!between[i])
             break;
@@ -518,23 +537,19 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
         @autoreleasepool {
             shown = show(between[i], 0, presenter.frame_gen->width(), presenter.frame_gen->height(), true);
         }
-        if (!shown) {
-            drawable_unavailable = true;
+        if (!shown)
             break;
-        }
         // Submit before the next picture so a full pool of screens can make progress
         submit(command_buffer);
         command_buffer = next;
     }
-    if (!drawable_unavailable) {
-        @autoreleasepool {
-            if (show(source, offset_y, width, height, false)) {
-                presenter.needs_redraw = false;
-                presenter.drew_overlay = has_overlays;
-                presenter.last_present = now;
-                if (!has_overlays)
-                    presenter.overlay_images.clear();
-            }
+    @autoreleasepool {
+        if (show(source, offset_y, width, height, false)) {
+            presenter.needs_redraw = false;
+            presenter.drew_overlay = has_overlays;
+            presenter.last_present = now;
+            if (!has_overlays)
+                presenter.overlay_images.clear();
         }
     }
     presenter.next_upload = (presenter.next_upload + 1) % Presenter::max_in_flight;

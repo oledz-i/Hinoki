@@ -394,6 +394,8 @@ struct Presenter {
     std::unique_ptr<MetalFrameGenerator> frame_gen;
     std::chrono::steady_clock::time_point last_source_time{};
     std::chrono::steady_clock::time_point last_present{};
+    uint32_t source_width = 0, source_height = 0;
+    unsigned source_frames = 0;
     bool drew_overlay = false;
     bool needs_redraw = true;
 
