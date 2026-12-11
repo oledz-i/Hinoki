@@ -22,6 +22,8 @@ bool continuous_frame_generation_enabled() { return continuous; }
 struct MetalFrameGenerator {
     static constexpr unsigned max_generated = 3;
     bool history_valid = false;
+    int static_pairs = 0;
+    bool diff_pending = false;
     unsigned new_frame(std::chrono::steady_clock::time_point, unsigned, unsigned);
 """ + fields + "};\n" + constants + cadence + """
 void run(int input, int hz, int target, int expected, bool jitter = false) {
@@ -35,9 +37,12 @@ void run(int input, int hz, int target, int expected, bool jitter = false) {
         if (i >= 240) total += 1 + n;
     }
     assert(std::abs(total - 240 * expected / input) <= 1);
+    g.history_valid = true;
+    g.static_pairs = 3;
+    g.diff_pending = true;
     now += std::chrono::seconds(1);
     g.new_frame(now, hz, target);
-    assert(!g.history_valid);
+    assert(!g.history_valid && !g.static_pairs && !g.diff_pending);
 }
 int main() {
     for (bool jitter : {false, true}) {
@@ -53,7 +58,14 @@ int main() {
     vulkan::continuous = false;
     run(30,60,60,60);
     run(60,120,120,120);
-    std::cout << "18 Metal cadence cases passed\\n";
+    for (bool jitter : {false, true}) {
+        run(60,120,90,90,jitter);
+        run(60,120,60,60,jitter);
+        run(30,120,90,90,jitter);
+        run(30,120,120,120,jitter);
+        run(24,60,60,60,jitter);
+    }
+    std::cout << "28 Metal cadence cases passed\\n";
 }
 """
 with tempfile.TemporaryDirectory() as temp:

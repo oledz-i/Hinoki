@@ -143,6 +143,7 @@ void MetalFrameGenerator::create_images(uint32_t w, uint32_t h) {
     field1 = make_image(blocks(l1_w), blocks(l1_h), MTLPixelFormatRGBA16Float);
     field2 = make_image(blocks(l1_w), blocks(l1_h), MTLPixelFormatRGBA16Float);
     intermediate = nil;
+    intermediate_backoff = 0;
     LOG_INFO("Frame generation (Metal): {}x{} frames, motion searched at {}x{}", w, h, l1_w, l1_h);
 }
 
@@ -181,6 +182,9 @@ unsigned MetalFrameGenerator::new_frame(std::chrono::steady_clock::time_point no
     repeat_current = false;
     if (discontinuity) {
         history_valid = false;
+        slot_credit = 0.0;
+        static_pairs = 0;
+        diff_pending = false;
         in_range_run = 0;
         out_of_range_run = 0;
         active = false;
@@ -205,41 +209,43 @@ unsigned MetalFrameGenerator::new_frame(std::chrono::steady_clock::time_point no
         phases = 1;
     else if (interval_ms >= 3.1 * refresh_ms)
         phases = 2;
-    const bool has_spare_refresh = interval_ms >= 1.8 * refresh_ms;
-    if (continuous) {
-        const unsigned wanted = target_hz ? std::min(target_hz, refresh_hz) : refresh_hz >= 100 && phases == 2 ? 90u : refresh_hz;
-        if (wanted != previous_target) {
-            previous_target = wanted;
-            slot_credit = 0.0;
+    if (!continuous) {
+        const bool pace_in_range = interval_ms >= (refresh_hz >= 100 ? 14.0 : min_interval_ms) && interval_ms <= max_interval_ms;
+        if (pace_in_range) {
+            out_of_range_run = 0;
+            if (!active && ++in_range_run >= frames_to_start)
+                active = true;
+        } else {
+            in_range_run = 0;
+            if (active && ++out_of_range_run >= frames_to_stop)
+                active = false;
         }
-        // Carry a fractional slot across groups. A late guest frame can use the refreshed display
-        // budget while a fast burst only spends the room actually needed by the target.
-        double desired = std::clamp(interval_ms * wanted / 1000.0 - 1.0, 0.0,
-            static_cast<double>(refresh_hz >= 100 ? max_generated : 2));
-        const double nearest = std::round(desired);
-        if (std::abs(desired - nearest) < 0.10)
-            desired = nearest;
-        slot_credit += desired;
-        const auto count = static_cast<unsigned>(slot_credit + 1e-6);
-        slot_credit = std::max(0.0, slot_credit - count);
-        return count;
+        if (!active || dt < interval_ms * 0.2 || interval_ms < 1.8 * refresh_ms) {
+            slot_credit = 0.0;
+            return 0;
+        }
+        if (!target_hz)
+            return phases;
     }
 
-    const bool pace_in_range = interval_ms >= (refresh_hz >= 100 ? 14.0 : min_interval_ms) && interval_ms <= max_interval_ms;
-    if (pace_in_range) {
-        out_of_range_run = 0;
-        if (!active && ++in_range_run >= frames_to_start)
-            active = true;
-    } else {
-        in_range_run = 0;
-        if (active && ++out_of_range_run >= frames_to_stop)
-            active = false;
+    // Explicit targets use the same fractional cadence in both modes. In particular,
+    // 60 to 90 Hz alternates one extra picture with none, even on a 120 Hz panel.
+    const unsigned wanted = target_hz ? std::min(target_hz, refresh_hz) : refresh_hz >= 100 && phases == 2 ? 90u : refresh_hz;
+    if (wanted != previous_target) {
+        previous_target = wanted;
+        slot_credit = 0.0;
     }
-    if (!active)
-        return 0;
-    const auto allowed = target_hz && target_hz < refresh_hz
-        ? static_cast<unsigned>(std::max(0.0, std::round(interval_ms * target_hz / 1000.0) - 1.0)) : phases;
-    return has_spare_refresh && dt >= interval_ms * 0.2 ? std::min(phases, allowed) : 0;
+    // Carry a fractional slot across groups. A late guest frame can use the refreshed display
+    // budget while a fast burst only spends the room actually needed by the target.
+    double desired = std::clamp(interval_ms * wanted / 1000.0 - 1.0, 0.0,
+        static_cast<double>(refresh_hz >= 100 ? max_generated : 2));
+    const double nearest = std::round(desired);
+    if (std::abs(desired - nearest) < 0.10)
+        desired = nearest;
+    slot_credit += desired;
+    const auto count = static_cast<unsigned>(slot_credit + 1e-6);
+    slot_credit = std::max(0.0, slot_credit - count);
+    return count;
 }
 
 void MetalFrameGenerator::dispatch(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> pipeline,
@@ -264,7 +270,13 @@ std::array<id<MTLTexture>, MetalFrameGenerator::max_generated> MetalFrameGenerat
     const bool continuous = vulkan::continuous_frame_generation_enabled();
     // Fractional cadence (60 -> 90) needs the immediately preceding source even
     // on a tick with no output slot. Stop copying once there is no sustained demand.
+    if (allocation_backoff) {
+        --allocation_backoff;
+        return result;
+    }
     if (!generated_count) {
+        if (!hist_w)
+            return result;
         if (++frames_without_slots > 2) {
             history_valid = false;
             if (frames_without_slots == 120 && hist_w) {
@@ -278,10 +290,6 @@ std::array<id<MTLTexture>, MetalFrameGenerator::max_generated> MetalFrameGenerat
         }
     } else {
         frames_without_slots = 0;
-    }
-    if (allocation_backoff) {
-        --allocation_backoff;
-        return result;
     }
     generated_count = std::min(generated_count, max_generated);
 
@@ -299,7 +307,7 @@ std::array<id<MTLTexture>, MetalFrameGenerator::max_generated> MetalFrameGenerat
         static_pairs = 0;
     }
     if (!hist[0] || !hist[1] || !luma0[0] || !luma0[1] || !luma1[0] || !luma1[1] || !field0 || !field1 || !field2) {
-        hist_w = hist_h = 0;
+        release_images();
         allocation_backoff = 60;
         LOG_WARN_ONCE("Frame generation (Metal): texture allocation failed, presenting the game frame");
         return result;
@@ -377,9 +385,10 @@ std::array<id<MTLTexture>, MetalFrameGenerator::max_generated> MetalFrameGenerat
             std::fill_n(result.begin(), generated_count, hist[target]);
         return result;
     }
-    if (!intermediate)
+    if (!intermediate && !intermediate_backoff)
         intermediate = make_image(hist_w, hist_h, MTLPixelFormatRGBA8Unorm);
     if (!intermediate) {
+        intermediate_backoff = intermediate_backoff ? intermediate_backoff - 1 : 60;
         [encoder endEncoding];
         if (continuous)
             std::fill_n(result.begin(), generated_count, hist[target]);

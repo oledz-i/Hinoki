@@ -335,6 +335,7 @@ private:
     unsigned previous_target = 0;
     unsigned frames_without_slots = 0;
     unsigned allocation_backoff = 0;
+    unsigned intermediate_backoff = 0;
     bool active = false;
     int in_range_run = 0;
     int out_of_range_run = 0;
@@ -417,6 +418,8 @@ struct Presenter {
     std::chrono::steady_clock::time_point last_present{};
     uint32_t source_width = 0, source_height = 0;
     unsigned source_frames = 0;
+    uint32_t output_width = 0, output_height = 0;
+    unsigned output_frames = 0;
     bool drew_overlay = false;
     bool needs_redraw = true;
 

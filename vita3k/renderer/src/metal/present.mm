@@ -469,7 +469,18 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     const uint32_t out_w = static_cast<uint32_t>(std::lround(display.viewport_w));
     const uint32_t out_h = static_cast<uint32_t>(std::lround(display.viewport_h));
     const bool smooth = presenter.filter != "Nearest";
-    const bool metalfx = source_settled && presenter.filter == "MetalFX";
+    // During rotation or interactive resizing, use the normal sampler until the
+    // viewport settles instead of constructing a new MetalFX scaler every frame.
+    if (presenter.output_width != out_w || presenter.output_height != out_h) {
+        presenter.output_width = out_w;
+        presenter.output_height = out_h;
+        presenter.output_frames = 0;
+    }
+    if (presenter.output_frames < 3)
+        ++presenter.output_frames;
+    const bool metalfx = source_settled && presenter.output_frames >= 3 && presenter.filter == "MetalFX";
+    if (presenter.output_frames == 3 && (out_w <= width || out_h <= height) && source_settled && source && presenter.scalers[0].scaler)
+        presenter.scalers = {};
 
     // Frame generation: in-between frames made from the last two, shown before this one
     std::array<id<MTLTexture>, MetalFrameGenerator::max_generated> between{};
@@ -479,9 +490,11 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     const unsigned target_hz = presentation::metal_target_hz().load(std::memory_order_relaxed);
     // Keep interactive dialog redraws independent from the game's motion history.
     const bool dialog_visible = has_overlays && state.overlay_manager->get<overlay::common_dialog_overlay>() != nullptr;
-    const bool generation_on = !dialog_visible && vulkan::frame_generation_enabled().load(std::memory_order_relaxed);
+    const bool generation_enabled = vulkan::frame_generation_enabled().load(std::memory_order_relaxed)
+        && !presentation::low_latency().load(std::memory_order_relaxed);
+    const bool generation_on = !dialog_visible && generation_enabled;
     const bool allowed = source_time != std::chrono::steady_clock::time_point{} && source_time > presenter.last_source_time;
-    if (source && source_settled && generation_on && allowed && !presentation::low_latency().load(std::memory_order_relaxed)) {
+    if (source && source_settled && generation_on && allowed) {
         if (!presenter.frame_gen)
             presenter.frame_gen = std::make_unique<MetalFrameGenerator>(impl);
         if (presenter.frame_gen->ready()) {
@@ -490,7 +503,7 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
             between = presenter.frame_gen->record(command_buffer, source, offset_y, width, height, slots, interpolated);
         }
     } else if (presenter.frame_gen && (!generation_on || allowed)) {
-        if (!vulkan::frame_generation_enabled().load(std::memory_order_relaxed))
+        if (!generation_enabled)
             presenter.frame_gen->release_images();
         else
             presenter.frame_gen->reset();
@@ -498,7 +511,7 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
 
     // Use at most one physical refresh for pacing. Basing this delay on a stalled guest feeds the
     // renderer's own back pressure back into the next guest frame and can settle at half speed.
-    const double minimum_duration = slots ? 0.92 / (target_hz == 60 ? 60 : refresh_hz) : 0.0;
+    const double minimum_duration = slots && between[0] ? 0.92 / (target_hz == 60 ? 60 : refresh_hz) : 0.0;
     id<MTLTexture> previous_generated = nil;
     id<MTLTexture> previous_upscaled = nil;
     // Each picture is drawn into a screen-sized image of the presenter's own; the presentation queue
@@ -511,8 +524,8 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     };
     std::optional<PendingPresent> pending;
     const auto show = [&](id<MTLTexture> texture, uint32_t part_y, uint32_t part_w, uint32_t part_h, bool generated, unsigned phase = 0) {
-        // An extra frame may wait briefly for room. The game already owns a reserved slot.
-        const auto slot = generated ? presenter.screen_slots->acquire(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_MSEC)) : real_slot;
+        // Never delay the reserved game picture for an optional interpolation phase.
+        const auto slot = generated ? presenter.screen_slots->acquire(DISPATCH_TIME_NOW) : real_slot;
         if (!slot)
             return false;
         __strong id<MTLTexture> &screen = presenter.screens[*slot];

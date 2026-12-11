@@ -589,16 +589,23 @@ static void draw_impl(MetalContext &context, SceGxmPrimitiveType type, SceGxmInd
     // scene copies, mask passes and off-aspect render targets untouched.
     MTLViewport viewport = ctx.viewport;
     double hud_scale = 1.0;
+    double hud_offset = 0.0;
     if (context.state.widescreen_x_scale < 1.0f && !maskupdate && gxm_fragment_program.renderer_data) {
         const auto mode = presentation::metal_hud_mode().load(std::memory_order_relaxed);
         const auto &fragment = *static_cast<const MetalFragmentProgram *>(gxm_fragment_program.renderer_data.get());
         const bool overlay = record.viewport_flat || (mode == 2 && record.front_depth_func == SCE_GXM_DEPTH_FUNC_ALWAYS
             && record.front_depth_write_mode != SCE_GXM_DEPTH_WRITE_ENABLED);
         const double aspect = double(ctx.target_width) / std::max(1.0, double(ctx.target_height));
+        // Extended mode also handles widgets drawn in local viewports. Transform
+        // viewport and scissor from attachment coordinates about the same centre.
+        const bool full_width = viewport.width == ctx.target_width && viewport.originX == 0.0;
+        const bool local = mode == 2 && viewport.originX >= 0.0 && viewport.width > 0.0
+            && viewport.originX + viewport.width <= ctx.target_width;
         if (mode != 1 && overlay && fragment.blend_enable && aspect >= 1.60 && aspect <= 1.90
-            && ctx.target_width >= 480 && viewport.width == ctx.target_width && viewport.originX == 0.0) {
+            && ctx.target_width >= 480 && (full_width || local)) {
             hud_scale = context.state.widescreen_x_scale;
-            viewport.originX = viewport.width * (1.0 - hud_scale) * 0.5;
+            hud_offset = ctx.target_width * (1.0 - hud_scale) * 0.5;
+            viewport.originX = hud_offset + viewport.originX * hud_scale;
             viewport.width *= hud_scale;
         }
     }
@@ -611,7 +618,7 @@ static void draw_impl(MetalContext &context, SceGxmPrimitiveType type, SceGxmInd
         // Metal wants the scissor inside the attachments
         MTLScissorRect scissor = ctx.scissor;
         if (hud_scale < 1.0 && scissor.width) {
-            const double left = viewport.originX + hud_scale * scissor.x;
+            const double left = hud_offset + hud_scale * scissor.x;
             const double right = left + hud_scale * scissor.width;
             scissor.x = static_cast<NSUInteger>(std::floor(left));
             scissor.width = static_cast<NSUInteger>(std::ceil(right)) - scissor.x;

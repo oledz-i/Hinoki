@@ -620,6 +620,8 @@ private:
     static constexpr u32 FG_MADE = 3;
     bool fg_ready{};
     bool fg_failed{};
+    std::array<u32, 6> fg_pending_layout{};
+    unsigned fg_layout_samples{};
     u32 fg_layout_width{}, fg_layout_height{}; ///< Screen size the pictures were made for
     u32 fg_slot_width{}, fg_slot_height{};     ///< Size of the slots (the smaller copies)
     /// The area of the color picture that is copied into a slot and where the made frame is drawn
@@ -1793,6 +1795,24 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
         }
     }
 
+    // Rotation and dragging the screen divider can change the crop every frame.
+    // Keep drawing native frames until the same geometry arrives three times.
+    const std::array<u32, 6> geometry{layout.width, layout.height, screens.left, screens.top,
+                                      screens.right, screens.bottom};
+    if (geometry != fg_pending_layout) {
+        fg_pending_layout = geometry;
+        fg_layout_samples = 0;
+        fg_prev = -1;
+        fg_prev_color = -1;
+        fx_reset = true;
+        fg_interval = 0.0;
+        fg_last_frame = {};
+    }
+    if (fg_layout_samples < 2) {
+        ++fg_layout_samples;
+        return false;
+    }
+
     AdaptFrameGeneration();
     const int size = FrameGenerationSize();
     if (layout.width != fg_layout_width || layout.height != fg_layout_height ||
@@ -1809,6 +1829,8 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
             fg_busy = std::make_shared<std::atomic<bool>>(false);
         }
         StopPacer();
+        fg_color = {};
+        fg_made = {};
         fg_prev_color = -1;
         fg_black_strikes = std::make_shared<std::atomic<int>>(0);
         fg_size = size;
@@ -3324,7 +3346,8 @@ void RendererMetal::StopPacer() {
     // old link still holds it could hang (seen when the screens were swapped, which stops and
     // restarts the pacing). The thread checks every 5 ms; the wait is bounded all the same.
     if (done != nil) {
-        dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC));
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) == 0)
+            return;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
 }
@@ -3356,6 +3379,10 @@ void RendererMetal::RenderScreenshot() {
     id<MTLBuffer> readback = [device newBufferWithLength:width * height * 4
                                                  options:MTLResourceStorageModeShared];
 
+    if (!target || !readback) {
+        LOG_ERROR(Render, "Unable to allocate screenshot buffers");
+        return;
+    }
     MTLRenderPassDescriptor* desc = [MTLRenderPassDescriptor renderPassDescriptor];
     desc.colorAttachments[0].texture = target;
     desc.colorAttachments[0].loadAction = MTLLoadActionClear;
