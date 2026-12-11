@@ -80,8 +80,6 @@ struct PresentationReads {
 struct DisplayPacer {
     struct Frame {
         id<MTLTexture> texture = nil;
-        float width = 0.0f;
-        float height = 0.0f;
         /// Set for the frames of display sync: the picture is finished once the event reaches
         /// the value. Such frames are drawn on a queue of their own (present_queue), so they do
         /// not wait behind the next frames of the game on the GPU.
@@ -128,7 +126,7 @@ struct DisplayPacer {
     u32 late_seconds = 0; ///< Seconds in a row with frames shown late
     double last_log = 0.0;
     /// Draws a frame over the whole drawable.
-    std::function<void(id<MTLRenderCommandEncoder>, const Frame&)> draw;
+    std::function<void(id<MTLRenderCommandEncoder>, id<MTLTexture>, float, float)> draw;
     /// Frames that have to be waiting before showing starts (the frame generation buffer: 2
     /// keeps one frame in hand, so a frame handed over a little late still makes its refresh).
     /// After a refresh found nothing to show it fills up again first.
@@ -258,7 +256,8 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
     pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> draw = [buffer renderCommandEncoderWithDescriptor:pass];
-    p->draw(draw, next);
+    p->draw(draw, next.texture, static_cast<float>(drawable.texture.width),
+            static_cast<float>(drawable.texture.height));
     [draw endEncoding];
     if (repeat) {
         // Not a frame of the game: not counted in the frame timing.
@@ -2786,9 +2785,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                 std::scoped_lock lock{pacer->mutex};
                 pacer->slot = std::clamp(interval * 0.5, 0.008, 0.05);
                 if (made) {
-                    pacer->waiting.push_back({made_texture, width, height, present_event, value});
+                    pacer->waiting.push_back({made_texture, present_event, value});
                 }
-                pacer->waiting.push_back({current, width, height, present_event, value});
+                pacer->waiting.push_back({current, present_event, value});
             }
             busy->store(false, std::memory_order_release);
             return;
@@ -3070,8 +3069,7 @@ bool RendererMetal::RenderDisplaySynced(CAMetalLayer* target,
     std::scoped_lock lock{fg_pacer->mutex};
     // The display link shows it once the frame before it has been on screen for its time.
     fg_pacer->slot = frame * held;
-    fg_pacer->waiting.push_back({current, static_cast<float>(layout.width),
-                                 static_cast<float>(layout.height), ds_event, ds_event_value});
+    fg_pacer->waiting.push_back({current, ds_event, ds_event_value});
     return true;
 }
 
@@ -3117,8 +3115,7 @@ bool RendererMetal::RenderPacedPlain(const Layout::FramebufferLayout& layout) {
     scheduler.Flush();
     std::scoped_lock lock{fg_pacer->mutex};
     fg_pacer->slot = 1.0 / 60.0;
-    fg_pacer->waiting.push_back({current, static_cast<float>(layout.width),
-                                 static_cast<float>(layout.height), ds_event, ds_event_value});
+    fg_pacer->waiting.push_back({current, ds_event, ds_event_value});
     return true;
 }
 
@@ -3148,8 +3145,8 @@ bool RendererMetal::StartPacer(CAMetalLayer* layer) {
         id<MTLRenderPipelineState> pipeline = present_pipeline;
         id<MTLSamplerState> sampler = present_samplers[0];
         pacer->draw = [pipeline, sampler](id<MTLRenderCommandEncoder> encoder,
-                                          const DisplayPacer::Frame& frame) {
-            EncodeFullscreen(encoder, pipeline, sampler, frame.texture, frame.width, frame.height);
+                                          id<MTLTexture> picture, float width, float height) {
+            EncodeFullscreen(encoder, pipeline, sampler, picture, width, height);
         };
 
         AzaharPacerDelegate* delegate = [AzaharPacerDelegate new];

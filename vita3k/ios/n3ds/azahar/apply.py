@@ -248,7 +248,7 @@ edit(SINK, "constexpr std::array sink_details = {\n", """constexpr std::array si
 #endif
 """)
 
-# ---- 2e2. microphone: Hinoki's (src/hinoki/mic_ios.mm) in the Cubeb slot, like the audio out ----
+# ---- 2e2. audio stretching and underrun recovery ----
 # Bound float PCM before converting it back to int16. SoundTouch can overshoot at transients.
 STRETCH = "src/audio_core/time_stretch.cpp"
 edit(STRETCH,

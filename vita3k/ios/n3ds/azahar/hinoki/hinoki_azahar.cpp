@@ -857,6 +857,7 @@ static bool NeedsNewLeafVulkan(u64 program_id) {
     case 0x0004000000086200: // Japan
     case 0x0004000000086300: // North America
     case 0x0004000000086400: // Europe
+    case 0x0004000000086500: // Korea
     case 0x0004000000198D00: // Welcome amiibo, Japan
     case 0x0004000000198E00: // Welcome amiibo, North America
     case 0x0004000000198F00: // Welcome amiibo, Europe

@@ -72,8 +72,10 @@ enum N3DSSettings {
     static var currentGame: String? {
         didSet {
             gameOverrides = [:]
-            sessionIsNew3DS = nil
-            sessionUsesMetal = nil
+            if currentGame != oldValue {
+                sessionIsNew3DS = nil
+                sessionUsesMetal = nil
+            }
             guard let id = currentGame else { return }
             for key in perGameKeys {
                 if let own = gameValue(key, for: id) { gameOverrides[key] = own }
