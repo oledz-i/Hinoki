@@ -204,10 +204,12 @@ bool MotionState::load_snapshot(state::Reader &in) {
     return true;
 }
 
-void MotionState::load_legacy_snapshot(uint64_t vblank_count) {
+void MotionState::load_legacy_snapshot(uint64_t vblank_count, uint64_t process_time_us) {
     const std::lock_guard lock(mutex);
-    // Older saves omit the sensor's counter. Its vblank clock supplies a usable estimate.
+    // Older saves omit the sensor clock. Seed it from the restored process and vblank
+    // clocks, since SDL's sensor timestamps can restart at zero on a state relaunch.
     last_counter = static_cast<uint32_t>(vblank_count);
+    sample_timestamp = std::min(process_time_us, std::numeric_limits<uint64_t>::max() / 2 - 1);
     resume_legacy_sampling = true;
 }
 

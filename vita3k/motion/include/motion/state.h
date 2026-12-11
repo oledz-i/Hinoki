@@ -69,5 +69,5 @@ struct MotionState {
     void reset_runtime();
     void save_snapshot(state::Writer &out);
     bool load_snapshot(state::Reader &in);
-    void load_legacy_snapshot(uint64_t vblank_count);
+    void load_legacy_snapshot(uint64_t vblank_count, uint64_t process_time_us);
 };

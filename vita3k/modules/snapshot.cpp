@@ -32,6 +32,7 @@
 #include <net/state.h>
 #include <ngs/snapshot.h>
 #include <ngs/state.h>
+#include <rtc/rtc.h>
 #include <touch/state.h>
 #include <util/log.h>
 #include <util/state_stream.h>
@@ -170,7 +171,8 @@ bool load_input(EmuEnvState &emuenv, state::Reader &in, bool has_motion_and_pres
     if (!in.ok())
         return false;
     if (!has_motion_and_pressure) {
-        emuenv.motion.load_legacy_snapshot(emuenv.display.vblank_count.load());
+        const auto process_time = emuenv.kernel.process_time_at(rtc_get_ticks(0));
+        emuenv.motion.load_legacy_snapshot(emuenv.display.vblank_count.load(), process_time);
         return true;
     }
     for (bool &enabled : touch.force_touch_enabled)
