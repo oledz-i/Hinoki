@@ -189,8 +189,8 @@ final class PerformanceHUDView: UIView {
 
         if sample.fps > 0 && now >= recordAfter {
             history.add(json)
-            history.add("Output \(outputFPS) FPS, generated \(generatedFPS) FPS, uneven \(irregular), peak present gap \(peak.formatted()) ms")
-            history.add(String(format: "Presentation: %.1f skipped/s, %.0f ms/s waiting", skipsPerSecond, waitMsPerSecond))
+            let pacing = String(format: "%.1f skipped/s, %.0f ms/s waiting", skipsPerSecond, waitMsPerSecond)
+            history.add("Output \(outputFPS) FPS, generated \(generatedFPS) FPS, uneven \(irregular), peak present gap \(peak.formatted()) ms, \(pacing)")
             benchmark.sample(fps: Double(sample.fps), outputFPS: Double(outputFPS), gap: peak, memory: sample.memoryUsed)
             recordAfter = now + 0.9
         }

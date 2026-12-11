@@ -547,21 +547,40 @@ struct SaveStatesSection: View {
             }
             Button(L("Cancel"), role: .cancel) {}
         }
-        .alert(L("Name this save state"), isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }), presenting: renaming) { slot in
-            TextField(L("Slot name"), text: $name)
-            Button(L("Save")) {
-                SaveStates.rename(app.titleId, slot: slot.index, name: name)
-                reload()
+        .sheet(item: $renaming) { slot in
+            CompatNavigationStack {
+                Form {
+                    Section {
+                        TextField(L("Slot name"), text: $name)
+                            .submitLabel(.done)
+                            .onSubmit { saveName(for: slot) }
+                    } footer: {
+                        Text(L("Clear the name to show the slot number again."))
+                    }
+                }
+                .navigationTitle(L("Name this save state"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(L("Cancel")) { renaming = nil }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L("Save")) { saveName(for: slot) }
+                    }
+                }
             }
-            Button(L("Cancel"), role: .cancel) {}
-        } message: { _ in
-            Text(L("Clear the name to show the slot number again."))
         }
         .alert(L("Save states"), isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button(L("OK"), role: .cancel) {}
         } message: {
             Text(error ?? "")
         }
+    }
+
+    private func saveName(for slot: SaveStates.Slot) {
+        SaveStates.rename(app.titleId, slot: slot.index, name: name)
+        renaming = nil
+        reload()
     }
 
     private func slotRow(_ slot: SaveStates.Slot) -> some View {
