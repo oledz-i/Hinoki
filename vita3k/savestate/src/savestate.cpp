@@ -340,6 +340,33 @@ bool read_header(File &file, Header &header, std::string &error) {
     return true;
 }
 
+// A version-2 state ends with a zero-length CHUNK_END. Check the footer before a
+// picker offers to restart the game, without reading or decompressing its memory.
+bool verify_footer(File &file, std::string &error) {
+    constexpr long chunk_header_size = 4 + 8 + 8 + 1;
+#ifdef _WIN32
+    const auto tell = _ftelli64;
+    const auto seek = _fseeki64;
+#else
+    const auto tell = ftello;
+    const auto seek = fseeko;
+#endif
+    const auto payload = tell(file.f);
+    uint32_t kind = 0;
+    uint64_t raw_size = 0, stored_size = 0;
+    uint8_t compressed = 0;
+    if (payload < 0 || seek(file.f, -chunk_header_size, SEEK_END) != 0
+        || tell(file.f) <= payload
+        || !file.read(&kind, sizeof(kind)) || !file.read(&raw_size, sizeof(raw_size))
+        || !file.read(&stored_size, sizeof(stored_size)) || !file.read(&compressed, sizeof(compressed))
+        || kind != CHUNK_END || raw_size != 0 || stored_size != 0 || compressed != 0
+        || seek(file.f, payload, SEEK_SET) != 0) {
+        error = "the state file is incomplete or damaged";
+        return false;
+    }
+    return true;
+}
+
 // A smaller copy of the screen for the slot list
 void write_thumbnail(const fs::path &path, std::vector<uint32_t> frame, uint32_t width, uint32_t height) {
     std::error_code ec;
@@ -608,7 +635,7 @@ std::optional<Info> read_info(const fs::path &path, std::string &error) {
         return std::nullopt;
     }
     Header header;
-    if (!read_header(file, header, error))
+    if (!read_header(file, header, error) || !verify_footer(file, error))
         return std::nullopt;
     Info info;
     info.title_id = header.title_id;
@@ -618,6 +645,10 @@ std::optional<Info> read_info(const fs::path &path, std::string &error) {
     info.saved_at = header.saved_at;
     std::error_code ec;
     info.file_size = fs::file_size(path, ec);
+    if (ec) {
+        error = "the state file can't be opened";
+        return std::nullopt;
+    }
     return info;
 }
 
@@ -632,7 +663,7 @@ Result restore(EmuEnvState &emuenv, const fs::path &path) {
         return fail("The state file can't be opened.");
     Header header;
     std::string error;
-    if (!read_header(file, header, error))
+    if (!read_header(file, header, error) || !verify_footer(file, error))
         return fail(error);
     if (header.title_id != emuenv.io.title_id)
         return fail("This state belongs to another game.");

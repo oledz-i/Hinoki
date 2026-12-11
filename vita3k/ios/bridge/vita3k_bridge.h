@@ -163,6 +163,8 @@ bool v3k_frame_generation_continuous(void);
 // In-between frames shown since Hinoki started
 uint64_t v3k_frame_generation_count(void);
 uint64_t v3k_presented_frame_count(void);
+uint64_t v3k_skipped_frame_count(void);
+uint64_t v3k_presentation_wait_ns(void);
 
 // ---- Performance overlay ----
 // JSON {"fps","avgFps","minFps","maxFps","frameMs","cpu","memoryUsed","memoryAvailable","resolutionScale",

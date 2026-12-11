@@ -2584,6 +2584,14 @@ uint64_t v3k_presented_frame_count(void) {
     return presentation::counters().shown.load(std::memory_order_relaxed);
 }
 
+uint64_t v3k_skipped_frame_count(void) {
+    return presentation::counters().skipped.load(std::memory_order_relaxed);
+}
+
+uint64_t v3k_presentation_wait_ns(void) {
+    return presentation::counters().wait_ns.load(std::memory_order_relaxed);
+}
+
 uint64_t v3k_frame_generation_count(void) {
     return renderer::vulkan::frame_generation_count().load(std::memory_order_relaxed);
 }

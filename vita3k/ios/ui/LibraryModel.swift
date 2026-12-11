@@ -382,8 +382,8 @@ final class LibraryModel: ObservableObject {
         setenv("V3K_PSTV_GAME", pstv == 1 ? "1" : pstv == 2 ? "0" : "", 1)
         if let stateSlot {
             let statePath = SaveStates.path(app.titleId, slot: stateSlot)
-            guard let info = SaveStates.info(atPath: statePath), info.titleId == app.titleId, info.appVersion == app.version else {
-                lastMessage = L("This state is missing or belongs to a different game version.")
+            if let issue = SaveStates.loadIssue(atPath: statePath, titleId: app.titleId, version: app.version) {
+                lastMessage = issue
                 return
             }
             v3k_savestate_restore_on_launch(statePath)

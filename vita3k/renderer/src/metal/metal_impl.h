@@ -382,9 +382,11 @@ struct Presenter {
     struct ScreenSlots {
         dispatch_semaphore_t available = dispatch_semaphore_create(screen_count);
         std::atomic<unsigned> free_mask{ (1u << screen_count) - 1 };
+        std::atomic<bool> retry_real_frame{ false };
 
         std::optional<size_t> acquire(dispatch_time_t deadline);
         void release(size_t index);
+        void skip(size_t index, bool generated);
     };
     std::array<id<MTLTexture>, screen_count> screens{};
     std::shared_ptr<ScreenSlots> screen_slots;

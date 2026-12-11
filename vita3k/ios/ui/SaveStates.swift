@@ -30,8 +30,13 @@ enum SaveStates {
         let path: String
         let info: Info?
         let thumbnail: UIImage?
+        var name: String? = nil
+        var isProtected = false
+        var issue: String? = nil
         var id: Int { index }
-        var isEmpty: Bool { info == nil }
+        var isEmpty: Bool { info == nil && issue == nil }
+        var canOrganize: Bool { (1...SaveStates.slotCount).contains(index) }
+        var label: String { name ?? SaveStates.label(index) }
     }
 
     static func folder(_ titleId: String) -> String {
@@ -51,16 +56,62 @@ enum SaveStates {
         return (folder(titleId) as NSString).appendingPathComponent(name + ".hnkstate")
     }
 
-    static func info(atPath path: String) -> Info? {
-        guard FileManager.default.fileExists(atPath: path), let pointer = v3k_savestate_info_json(path) else { return nil }
-        defer { v3k_free_string(pointer) }
-        guard let data = String(cString: pointer).data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(Info.self, from: data)
+    private struct ReadError: Decodable {
+        let error: String
+    }
+
+    private static func inspect(_ path: String) -> (info: Info?, issue: String?) {
+        guard FileManager.default.fileExists(atPath: path) else { return (nil, nil) }
+        if let json = takeString(v3k_savestate_info_json(path)), let data = json.data(using: .utf8) {
+            let decoder = JSONDecoder()
+            if let info = try? decoder.decode(Info.self, from: data) { return (info, nil) }
+            if let error = try? decoder.decode(ReadError.self, from: data) { return (nil, L(error.error)) }
+        }
+        return (nil, L("The save state couldn't be read."))
+    }
+
+    static func info(atPath path: String) -> Info? { inspect(path).info }
+
+    static func loadIssue(atPath path: String, titleId: String, version: String?) -> String? {
+        let state = inspect(path)
+        if let issue = state.issue { return issue }
+        guard let info = state.info, info.titleId == titleId, info.appVersion == version else {
+            return L("This state is missing or belongs to a different game version.")
+        }
+        return nil
+    }
+
+    private static func preferenceKey(_ titleId: String, _ slot: Int, _ property: String) -> String {
+        "v3k.state.\(titleId).\(slot).\(property)"
+    }
+
+    private static func isProtected(_ titleId: String, _ slot: Int) -> Bool {
+        (1...slotCount).contains(slot) && UserDefaults.standard.bool(forKey: preferenceKey(titleId, slot, "protected"))
+    }
+
+    static func setProtected(_ protected: Bool, _ titleId: String, slot: Int) {
+        guard (1...slotCount).contains(slot) else { return }
+        UserDefaults.standard.set(protected, forKey: preferenceKey(titleId, slot, "protected"))
+    }
+
+    static func rename(_ titleId: String, slot: Int, name: String) {
+        guard (1...slotCount).contains(slot) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = preferenceKey(titleId, slot, "name")
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: key)
+        } else {
+            UserDefaults.standard.set(String(trimmed.prefix(48)), forKey: key)
+        }
     }
 
     static func slot(_ titleId: String, _ index: Int) -> Slot {
         let file = path(titleId, slot: index)
-        return Slot(index: index, path: file, info: info(atPath: file), thumbnail: UIImage(contentsOfFile: file + ".png"))
+        let state = inspect(file)
+        let name = UserDefaults.standard.string(forKey: preferenceKey(titleId, index, "name"))
+        let thumbnail = state.info == nil ? nil : UIImage(contentsOfFile: file + ".png")
+        return Slot(index: index, path: file, info: state.info, thumbnail: thumbnail,
+                    name: name, isProtected: isProtected(titleId, index), issue: state.issue)
     }
 
     static func slots(_ titleId: String) -> [Slot] {
@@ -122,6 +173,10 @@ enum SaveStates {
             done(L("A save state operation is already running."))
             return
         }
+        guard !isProtected(titleId, slot) else {
+            done(L("This save state slot is protected."))
+            return
+        }
         writing = true
         let file = path(titleId, slot: slot)
         let buildName = build
@@ -145,9 +200,8 @@ enum SaveStates {
     static func loadNow(_ titleId: String, slot: Int, preserveUndo: Bool = true,
                         undoFailed: ((String) -> Void)? = nil, failed: @escaping (String) -> Void) {
         let target = path(titleId, slot: slot)
-        guard let state = info(atPath: target), state.titleId == titleId,
-              state.appVersion == VitaSession.appVersion else {
-            failed(L("This state is missing or belongs to a different game version."))
+        if let issue = loadIssue(atPath: target, titleId: titleId, version: VitaSession.appVersion) {
+            failed(issue)
             return
         }
         guard !writing, !v3k_savestate_busy() else {
@@ -172,10 +226,21 @@ enum SaveStates {
         model.launch(app, stateSlot: slot)
     }
 
-    static func delete(_ titleId: String, slot: Int) {
+    @MainActor
+    static func delete(_ titleId: String, slot: Int) -> String? {
+        guard !writing, !v3k_savestate_busy() else { return L("A save state operation is already running.") }
+        guard !isProtected(titleId, slot) else { return L("This save state slot is protected.") }
         let file = path(titleId, slot: slot)
-        try? FileManager.default.removeItem(atPath: file)
+        do {
+            if FileManager.default.fileExists(atPath: file) {
+                try FileManager.default.removeItem(atPath: file)
+            }
+        } catch {
+            return L("The save state couldn't be deleted.")
+        }
         try? FileManager.default.removeItem(atPath: file + ".png")
+        rename(titleId, slot: slot, name: "")
+        return nil
     }
 
     static func dateText(_ seconds: Double) -> String {
@@ -302,7 +367,7 @@ struct SaveStateSheet: View {
             SaveStateRow(slot: slot)
         }
         .buttonStyle(.plain)
-        .disabled(working || (mode == .load && slot.isEmpty))
+        .disabled(working || (mode == .load ? slot.info == nil : slot.isProtected))
         .opacity(mode == .load && slot.isEmpty ? 0.55 : 1)
     }
 
@@ -321,7 +386,8 @@ struct SaveStateSheet: View {
                     error = failure
                     reload()
                 } else {
-                    close(String(format: L("Saved to slot %lld"), slot.index))
+                    close(slot.name.map { String(format: L("Saved to %@"), $0) }
+                        ?? String(format: L("Saved to slot %lld"), slot.index))
                 }
             }
         case .load:
@@ -373,9 +439,20 @@ struct SaveStateRow: View {
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.white.opacity(0.35), lineWidth: 0.5))
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(SaveStates.label(slot.index))
-                    .font(VitaFont.font(17, bold: true))
-                    .foregroundStyle(.white)
+                HStack(spacing: 6) {
+                    Text(slot.label).lineLimit(1)
+                    if slot.isProtected {
+                        Image(systemName: "lock.fill")
+                            .accessibilityLabel(L("Protected"))
+                    }
+                }
+                .font(VitaFont.font(17, bold: true))
+                .foregroundStyle(.white)
+                if slot.name != nil {
+                    Text(SaveStates.label(slot.index))
+                        .font(VitaFont.font(11))
+                        .foregroundStyle(.white.opacity(0.7))
+                }
                 if let info = slot.info {
                     Text(SaveStates.dateText(info.savedAt))
                         .font(VitaFont.font(14))
@@ -387,7 +464,7 @@ struct SaveStateRow: View {
                         .font(VitaFont.font(12))
                         .foregroundStyle(.white.opacity(0.6))
                 } else {
-                    Text("Empty")
+                    Text(slot.issue ?? L("Empty"))
                         .font(VitaFont.font(14))
                         .foregroundStyle(.white.opacity(0.6))
                 }
@@ -444,6 +521,9 @@ struct SaveStatesSection: View {
     @State private var slots: [SaveStates.Slot] = []
     @State private var undo: SaveStates.Slot?
     @State private var deleting: SaveStates.Slot?
+    @State private var renaming: SaveStates.Slot?
+    @State private var name = ""
+    @State private var error: String?
 
     var body: some View {
         Section {
@@ -462,9 +542,25 @@ struct SaveStatesSection: View {
         .onAppear(perform: reload)
         .confirmationDialog(L("Delete this state?"), isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { slot in
             Button(L("Delete"), role: .destructive) {
-                SaveStates.delete(app.titleId, slot: slot.index)
+                error = SaveStates.delete(app.titleId, slot: slot.index)
                 reload()
             }
+            Button(L("Cancel"), role: .cancel) {}
+        }
+        .alert(L("Name this save state"), isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }), presenting: renaming) { slot in
+            TextField(L("Slot name"), text: $name)
+            Button(L("Save")) {
+                SaveStates.rename(app.titleId, slot: slot.index, name: name)
+                reload()
+            }
+            Button(L("Cancel"), role: .cancel) {}
+        } message: { _ in
+            Text(L("Clear the name to show the slot number again."))
+        }
+        .alert(L("Save states"), isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button(L("OK"), role: .cancel) {}
+        } message: {
+            Text(error ?? "")
         }
     }
 
@@ -488,10 +584,31 @@ struct SaveStatesSection: View {
                 }
                 .buttonStyle(.bordered)
                 .accessibilityLabel(L("Export state file"))
-                Button(role: .destructive) { deleting = slot } label: {
-                    Image(systemName: "trash")
+                Menu {
+                    if slot.canOrganize {
+                        Button {
+                            name = slot.name ?? ""
+                            renaming = slot
+                        } label: {
+                            Label(L("Rename"), systemImage: "pencil")
+                        }
+                        Button {
+                            SaveStates.setProtected(!slot.isProtected, app.titleId, slot: slot.index)
+                            reload()
+                        } label: {
+                            Label(slot.isProtected ? L("Unprotect slot") : L("Protect slot"),
+                                  systemImage: slot.isProtected ? "lock.open" : "lock")
+                        }
+                    }
+                    Button(role: .destructive) { deleting = slot } label: {
+                        Label(L("Delete"), systemImage: "trash")
+                    }
+                    .disabled(slot.isProtected)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
                 }
                 .buttonStyle(.bordered)
+                .accessibilityLabel(L("Save state options"))
             }
         }
         .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))

@@ -18,6 +18,7 @@ enum HUDSettings {
     static let items: [Item] = [
         Item(key: "fps", title: "Frame rate", detail: "Frames per second", defaultOn: true),
         Item(key: "frametime", title: "Frame time", detail: "Milliseconds per frame", defaultOn: true),
+        Item(key: "presentation", title: "Presentation stalls", detail: "Skipped screen submissions and time spent waiting to present, per second", defaultOn: false),
         Item(key: "minmax", title: "Min / average / max FPS", detail: "Over the last seconds", defaultOn: false),
         Item(key: "cpu", title: "CPU use", detail: "Share of all CPU cores the emulator uses", defaultOn: true),
         Item(key: "memory", title: "Memory", detail: "Used, and left before iOS would close the app; with RAM helpers on, what they lend", defaultOn: true),
@@ -68,6 +69,8 @@ final class PerformanceHUDView: UIView {
     private var generatedCount = v3k_frame_generation_count()
     private var generatedAt = ProcessInfo.processInfo.systemUptime
     private var unevenCount = v3k_uneven_frame_count()
+    private var skippedCount = v3k_skipped_frame_count()
+    private var presentationWait = v3k_presentation_wait_ns()
     private let history = GameHitchHistory()
     let benchmark = GameSceneBenchmark()
     private var recordAfter = 0.0
@@ -169,6 +172,12 @@ final class PerformanceHUDView: UIView {
         let count = v3k_frame_generation_count()
         let presented = v3k_presented_frame_count()
         let uneven = v3k_uneven_frame_count()
+        let skipped = v3k_skipped_frame_count()
+        let wait = v3k_presentation_wait_ns()
+        let skipsPerSecond = Double(skipped >= skippedCount ? skipped - skippedCount : 0) / seconds
+        let waitMsPerSecond = Double(wait >= presentationWait ? wait - presentationWait : 0) / seconds / 1_000_000
+        skippedCount = skipped
+        presentationWait = wait
         let outputFPS = Int((Double(presented >= presentedCount ? presented - presentedCount : 0) / seconds).rounded())
         let generatedFPS = Int((Double(count >= generatedCount ? count - generatedCount : 0) / seconds).rounded())
         let irregular = uneven >= unevenCount ? uneven - unevenCount : 0
@@ -181,6 +190,7 @@ final class PerformanceHUDView: UIView {
         if sample.fps > 0 && now >= recordAfter {
             history.add(json)
             history.add("Output \(outputFPS) FPS, generated \(generatedFPS) FPS, uneven \(irregular), peak present gap \(peak.formatted()) ms")
+            history.add(String(format: "Presentation: %.1f skipped/s, %.0f ms/s waiting", skipsPerSecond, waitMsPerSecond))
             benchmark.sample(fps: Double(sample.fps), outputFPS: Double(outputFPS), gap: peak, memory: sample.memoryUsed)
             recordAfter = now + 0.9
         }
@@ -208,6 +218,11 @@ final class PerformanceHUDView: UIView {
             if outputFPS > 0, irregular > 0 || peak > 50 {
                 primary.append(segment("waveform.path", String(format: "%.0f ms · %llu", peak, irregular), color: .systemYellow, size: small, weight: .medium))
             }
+        }
+        if HUDSettings.isOn("presentation") {
+            let color: UIColor = skipsPerSecond >= 1 ? .systemYellow : dim
+            secondary.append(segment("hourglass", String(format: L("%.0f ms/s · %.1f skipped/s"), waitMsPerSecond, skipsPerSecond),
+                                     color: color, size: small, weight: .medium))
         }
         if HUDSettings.isOn("minmax") {
             secondary.append(segment("chart.bar.fill", "\(sample.minFps)/\(sample.avgFps)/\(sample.maxFps)", color: dim, size: small, weight: .medium))

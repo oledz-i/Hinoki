@@ -115,6 +115,13 @@ void Presenter::ScreenSlots::release(size_t index) {
     dispatch_semaphore_signal(available);
 }
 
+void Presenter::ScreenSlots::skip(size_t index, bool generated) {
+    presentation::counters().skipped.fetch_add(1, std::memory_order_relaxed);
+    if (!generated)
+        retry_real_frame.store(true, std::memory_order_relaxed);
+    release(index);
+}
+
 void Presenter::drain_presentations() {
     if (present_queue)
         dispatch_sync(present_queue, ^{});
@@ -165,8 +172,7 @@ void Presenter::present_async(MetalStateImpl &impl, id<MTLCommandBuffer> produce
             id<MTLCommandBuffer> copy = drawable && producer.status == MTLCommandBufferStatusCompleted
                 ? [target_queue commandBuffer] : nil;
             if (!copy) {
-                presentation::counters().skipped.fetch_add(1, std::memory_order_relaxed);
-                slots->release(slot);
+                slots->skip(slot, generated);
                 return;
             }
             copy.label = @"Present";
@@ -177,8 +183,7 @@ void Presenter::present_async(MetalStateImpl &impl, id<MTLCommandBuffer> produce
             pass.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> encoder = [copy renderCommandEncoderWithDescriptor:pass];
             if (!encoder) {
-                presentation::counters().skipped.fetch_add(1, std::memory_order_relaxed);
-                slots->release(slot);
+                slots->skip(slot, generated);
                 return;
             }
             [encoder setViewport:MTLViewport{ 0, 0, static_cast<double>(target.width), static_cast<double>(target.height), 0, 1 }];
@@ -199,9 +204,10 @@ void Presenter::present_async(MetalStateImpl &impl, id<MTLCommandBuffer> produce
             else
                 [copy presentDrawable:drawable];
             [copy addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-                if (completed.status != MTLCommandBufferStatusCompleted)
-                    presentation::counters().skipped.fetch_add(1, std::memory_order_relaxed);
-                slots->release(slot);
+                if (completed.status == MTLCommandBufferStatusCompleted)
+                    slots->release(slot);
+                else
+                    slots->skip(slot, generated);
             }];
             [copy commit];
         }
@@ -339,11 +345,13 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
         presenter.layer.drawableSize = CGSizeMake(drawable_w, drawable_h);
     const auto now = std::chrono::steady_clock::now();
     const bool new_source = source_time != std::chrono::steady_clock::time_point{};
-    const auto redraw_interval = std::chrono::milliseconds(has_overlays || !state.context ? 16 : 250);
+    const bool retry = presenter.screen_slots->retry_real_frame.load(std::memory_order_relaxed);
+    const auto redraw_interval = std::chrono::milliseconds(has_overlays || !state.context || retry ? 16 : 250);
     if (!new_source && !resized && !presenter.needs_redraw && has_overlays == presenter.drew_overlay
         && now - presenter.last_present < redraw_interval)
         return;
     // Keep the new image eligible if a resize or an unavailable layer interrupts presentation.
+    presenter.screen_slots->retry_real_frame.exchange(false, std::memory_order_relaxed);
     presenter.needs_redraw = true;
 
     // where the picture goes (and where touches land), as the Vulkan renderer places it
@@ -377,7 +385,11 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
 
     // not too far ahead of the screen
     dispatch_semaphore_t semaphore = presenter.frames_in_flight[presenter.next_upload];
-    if (dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)) != 0) {
+    const auto upload_wait_start = std::chrono::steady_clock::now();
+    const long upload_timed_out = dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC));
+    presentation::counters().wait_ns.fetch_add(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - upload_wait_start).count(), std::memory_order_relaxed);
+    if (upload_timed_out) {
         presentation::counters().skipped.fetch_add(1, std::memory_order_relaxed);
         LOG_WARN_ONCE("Metal: the screen did not take a frame for 250 ms, skipping one");
         return;
