@@ -188,6 +188,42 @@ void VKSurfaceCache::destroy_framebuffers(vk::ImageView view) {
     }
 }
 
+uint32_t VKSurfaceCache::release_stale_surfaces(uint64_t min_age) {
+    uint32_t released = 0;
+    const uint64_t now = state.frame_timestamp;
+    color_surface_queue.for_each_from_lru([&](ColorSurfaceCacheInfo *info) {
+        if (!info->texture.image || info == last_written_surface || info->need_post_surface_sync)
+            return true;
+        if (now - info->last_frame_used < min_age)
+            return true;
+        destroy_surface(*info);
+        if (info->data) {
+            const auto found = color_address_lookup.find(info->data.address());
+            if (found != color_address_lookup.end() && found->second == info)
+                color_address_lookup.erase(found);
+        }
+        info->data = Ptr<void>();
+        released++;
+        return true;
+    });
+    ds_surface_queue.for_each_from_lru([&](DepthStencilSurfaceCacheInfo *info) {
+        if (!info->texture.image || now - info->last_frame_used < min_age)
+            return true;
+        for (auto *lookup : { &depth_address_lookup, &stencil_address_lookup }) {
+            for (auto it = lookup->begin(); it != lookup->end();) {
+                if (it->second == info)
+                    it = lookup->erase(it);
+                else
+                    ++it;
+            }
+        }
+        destroy_surface(*info);
+        released++;
+        return true;
+    });
+    return released;
+}
+
 void VKSurfaceCache::destroy_surface(ColorSurfaceCacheInfo &info) {
     vkutil::DestroyQueue &destroy_queue = state.frame().destroy_queue;
 
@@ -468,6 +504,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
             color_surface_queue.set_as_lru(&info);
         } else {
             color_surface_queue.set_as_mru(&info);
+            info.last_frame_used = state.frame_timestamp;
             info.bound_width = static_cast<uint16_t>(std::min<uint32_t>(original_width, info.original_width));
             info.bound_height = static_cast<uint16_t>(std::min<uint32_t>(original_height, info.original_height));
 
@@ -504,6 +541,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
         color_address_lookup.erase(info_added.data.address());
 
     color_surface_queue.set_as_mru(&info_added);
+    info_added.last_frame_used = state.frame_timestamp;
     info_added.last_frame_rendered = state.frame_timestamp;
 
     color_address_lookup[address] = &info_added;
@@ -750,6 +788,7 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
 
     // We should be able to use this texture, so set it as mru
     color_surface_queue.set_as_mru(&info);
+    info.last_frame_used = state.frame_timestamp;
 
     const vk::ImageView color_handle_view = reinterpret_cast<VKContext *>(state.context)->current_color_view;
     const bool is_same_image = (color_handle_view == info.texture.view)
@@ -1062,6 +1101,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
     if (cached_info != nullptr) {
         // this the most recently used depth-stencil surface
         ds_surface_queue.set_as_mru(cached_info);
+        cached_info->last_frame_used = state.frame_timestamp;
 
         bool need_remake = cached_info->texture.width < width
             || cached_info->texture.height < height
@@ -1088,6 +1128,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
 
     // update the lookup info
     ds_surface_queue.set_as_mru(cached_info);
+    cached_info->last_frame_used = state.frame_timestamp;
     if (depth_stencil->depth_data)
         depth_address_lookup[depth_stencil->depth_data.address()] = cached_info;
     if (depth_stencil->stencil_data)
@@ -1253,6 +1294,7 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_depth_stencil_as_tex
 
     // we sample from it, set the surface as most recently used
     ds_surface_queue.set_as_mru(found_info);
+    found_info->last_frame_used = state.frame_timestamp;
 
     // take MSAA into account
     width /= cached_info.samples_per_texel_x;

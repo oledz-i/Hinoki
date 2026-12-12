@@ -44,6 +44,13 @@ inline std::atomic<bool> &low_headroom() {
     return value;
 }
 
+// Less than 256 MiB left before iOS closes the app (4 GB phones, long sessions): the texture cache
+// and the surface cache give memory back right away (see their uses)
+inline std::atomic<bool> &critical_headroom() {
+    static std::atomic<bool> value{ false };
+    return value;
+}
+
 inline std::atomic<uint32_t> &pressure() {
     static std::atomic<uint32_t> value{ 0 };
     return value;

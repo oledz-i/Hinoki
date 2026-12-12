@@ -16,6 +16,9 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include <algorithm>
+#include <array>
+#include <cstring>
+#include <vector>
 
 #include <gxm/functions.h>
 #include <gxm/types.h>
@@ -197,6 +200,108 @@ static void perform_transfer_copy_mode(MemState &mem, const SceGxmTransferImage 
     }
 }
 
+// Transfers between two formats (the PS Vita converts each pixel): read into RGBA8, write out. Need
+// For Speed Most Wanted copies ABGR8888 into GR88 surfaces; without it they stayed empty
+static bool decode_transfer_pixel(SceGxmTransferFormat format, const uint8_t *p, std::array<uint8_t, 4> &out) {
+    const auto expand = [](uint32_t value, uint32_t bits) { return static_cast<uint8_t>(bits == 8 ? value : (value * 255 + ((1u << bits) - 1) / 2) / ((1u << bits) - 1)); };
+    uint16_t v16;
+    switch (format) {
+    case SCE_GXM_TRANSFER_FORMAT_U8_R:
+        out = { p[0], 0, 0, 255 };
+        return true;
+    case SCE_GXM_TRANSFER_FORMAT_U8U8_GR:
+        out = { p[0], p[1], 0, 255 };
+        return true;
+    case SCE_GXM_TRANSFER_FORMAT_U8U8U8_BGR:
+        out = { p[0], p[1], p[2], 255 };
+        return true;
+    case SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR:
+        out = { p[0], p[1], p[2], p[3] };
+        return true;
+    case SCE_GXM_TRANSFER_FORMAT_U5U6U5_BGR:
+        memcpy(&v16, p, 2);
+        out = { expand(v16 & 0x1F, 5), expand((v16 >> 5) & 0x3F, 6), expand(v16 >> 11, 5), 255 };
+        return true;
+    case SCE_GXM_TRANSFER_FORMAT_U1U5U5U5_ABGR:
+        memcpy(&v16, p, 2);
+        out = { expand(v16 & 0x1F, 5), expand((v16 >> 5) & 0x1F, 5), expand((v16 >> 10) & 0x1F, 5), static_cast<uint8_t>((v16 >> 15) ? 255 : 0) };
+        return true;
+    case SCE_GXM_TRANSFER_FORMAT_U4U4U4U4_ABGR:
+        memcpy(&v16, p, 2);
+        out = { expand(v16 & 0xF, 4), expand((v16 >> 4) & 0xF, 4), expand((v16 >> 8) & 0xF, 4), expand(v16 >> 12, 4) };
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool encode_transfer_pixel(SceGxmTransferFormat format, uint8_t *p, const std::array<uint8_t, 4> &c) {
+    const auto shrink = [](uint8_t value, uint32_t bits) { return static_cast<uint32_t>((value * ((1u << bits) - 1) + 127) / 255); };
+    uint16_t v16;
+    switch (format) {
+    case SCE_GXM_TRANSFER_FORMAT_U8_R:
+        p[0] = c[0];
+        return true;
+    case SCE_GXM_TRANSFER_FORMAT_U8U8_GR:
+        p[0] = c[0];
+        p[1] = c[1];
+        return true;
+    case SCE_GXM_TRANSFER_FORMAT_U8U8U8_BGR:
+        memcpy(p, c.data(), 3);
+        return true;
+    case SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR:
+        memcpy(p, c.data(), 4);
+        return true;
+    case SCE_GXM_TRANSFER_FORMAT_U5U6U5_BGR:
+        v16 = static_cast<uint16_t>(shrink(c[0], 5) | (shrink(c[1], 6) << 5) | (shrink(c[2], 5) << 11));
+        memcpy(p, &v16, 2);
+        return true;
+    case SCE_GXM_TRANSFER_FORMAT_U1U5U5U5_ABGR:
+        v16 = static_cast<uint16_t>(shrink(c[0], 5) | (shrink(c[1], 5) << 5) | (shrink(c[2], 5) << 10) | ((c[3] >= 128 ? 1u : 0u) << 15));
+        memcpy(p, &v16, 2);
+        return true;
+    case SCE_GXM_TRANSFER_FORMAT_U4U4U4U4_ABGR:
+        v16 = static_cast<uint16_t>(shrink(c[0], 4) | (shrink(c[1], 4) << 4) | (shrink(c[2], 4) << 8) | (shrink(c[3], 4) << 12));
+        memcpy(p, &v16, 2);
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool transfer_conversion_supported(SceGxmTransferFormat src, SceGxmTransferFormat dst) {
+    std::array<uint8_t, 4> probe{};
+    uint8_t bytes[4] = {};
+    return decode_transfer_pixel(src, bytes, probe) && encode_transfer_pixel(dst, bytes, probe);
+}
+
+static void perform_transfer_convert(MemState &mem, const SceGxmTransferImage &src, const SceGxmTransferImage &dst, SceGxmTransferType src_type, SceGxmTransferType dst_type) {
+    const uint8_t *src_ptr = src.address.cast<uint8_t>().get(mem);
+    uint8_t *dst_ptr = dst.address.cast<uint8_t>().get(mem);
+    if (!src_ptr || !dst_ptr || src.width == 0 || src.height == 0)
+        return;
+    const auto offset = [](uint32_t x, uint32_t y, const SceGxmTransferImage &img, SceGxmTransferType type, int64_t pixel_bytes) -> int64_t {
+        if (type == SCE_GXM_TRANSFER_LINEAR)
+            return y * static_cast<int64_t>(img.stride) + x * pixel_bytes;
+        if (type == SCE_GXM_TRANSFER_TILED) {
+            const int64_t stride_pixel = img.stride / pixel_bytes;
+            const uint32_t in_tile = ((y % 32) * 32) + (x % 32);
+            const int64_t tile = (stride_pixel / 32) * (y / 32) + (x / 32);
+            return (tile * 1024 + in_tile) * pixel_bytes;
+        }
+        return texture::encode_morton(x, y, img.width, img.height) * pixel_bytes;
+    };
+    const int64_t src_bytes = gxm::get_bits_per_pixel(src.format) / 8, dst_bytes = gxm::get_bits_per_pixel(dst.format) / 8;
+    // read everything first: source and destination may overlap
+    std::vector<std::array<uint8_t, 4>> pixels(static_cast<size_t>(src.width) * src.height);
+    for (uint32_t dy = 0; dy < src.height; dy++)
+        for (uint32_t dx = 0; dx < src.width; dx++)
+            decode_transfer_pixel(src.format, src_ptr + offset(src.x + dx, src.y + dy, src, src_type, src_bytes), pixels[static_cast<size_t>(dy) * src.width + dx]);
+    for (uint32_t dy = 0; dy < src.height; dy++)
+        for (uint32_t dx = 0; dx < src.width; dx++)
+            encode_transfer_pixel(dst.format, dst_ptr + offset(dst.x + dx, dst.y + dy, dst, dst_type, dst_bytes), pixels[static_cast<size_t>(dy) * src.width + dx]);
+}
+
 COMMAND(handle_transfer_copy) {
     TRACY_FUNC_COMMANDS(handle_transfer_copy);
     const uint32_t colorKeyValue = helper.pop<uint32_t>();
@@ -209,8 +314,21 @@ COMMAND(handle_transfer_copy) {
     SceGxmTransferType dst_type = helper.pop<SceGxmTransferType>();
 
     if (src_fmt != dst_fmt) {
-        LOG_ERROR_ONCE("Unhandled format conversion from 0x{:0X} to 0x{:0X}", fmt::underlying(src_fmt), fmt::underlying(dst_fmt));
-        delete[] images;
+        if (!transfer_conversion_supported(src_fmt, dst_fmt)) {
+            LOG_ERROR_ONCE("Unhandled format conversion from 0x{:0X} to 0x{:0X}", fmt::underlying(src_fmt), fmt::underlying(dst_fmt));
+            delete[] images;
+            return;
+        }
+        LOG_INFO_ONCE("Transfer copies convert between formats (first: 0x{:0X} to 0x{:0X})", fmt::underlying(src_fmt), fmt::underlying(dst_fmt));
+        vulkan::CallbackRequestFunction convert_operation = [=, &mem]() {
+            perform_transfer_convert(mem, images[0], images[1], src_type, dst_type);
+            delete[] images;
+        };
+        if (renderer.current_backend == Backend::Vulkan && renderer.features.enable_memory_mapping && !renderer.disable_surface_sync) {
+            if (dynamic_cast<vulkan::VKState &>(renderer).surface_cache.check_for_surface(mem, images[0].address.address(), convert_operation, images[1].address.address()))
+                return;
+        }
+        convert_operation();
         return;
     }
 

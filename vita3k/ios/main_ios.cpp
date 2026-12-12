@@ -46,6 +46,7 @@
 #include <kernel/thread/thread_state.h>
 #include <mem/functions.h>
 #include <renderer/vulkan/device_lost.h>
+#include <savestate/savestate.h>
 #include <sdl-frontend/session.h>
 #include <util/address_space.h>
 #include <util/gpu_memory.h>
@@ -302,12 +303,14 @@ int main(int argc, char *argv[]) {
         app::AppSessionController session_controller(*emuenv);
         g_user_paused = false;
         g_session = &session_controller;
+        savestate::set_pause_query([&session_controller] { return session_controller.is_paused(); });
         g_audio_output_wanted = true;
         g_audio_output_allowed = true;
 
         // Watchdog: logs memory headroom and stalls, and makes sure Quit always gets you out even if the
         // game is stuck (iOS has no other way to leave a hung game except the app switcher)
         gpu_memory::low_headroom().store(false, std::memory_order_relaxed);
+        gpu_memory::critical_headroom().store(false, std::memory_order_relaxed);
         std::atomic_bool session_over{ false };
         std::thread watchdog([emuenv, &session_over, title_id] {
             using namespace std::chrono_literals;
@@ -354,6 +357,15 @@ int main(int argc, char *argv[]) {
                         gpu_memory::low_headroom().store(true, std::memory_order_relaxed);
                     else if (low && memory_left > 768ull * 1024 * 1024)
                         gpu_memory::low_headroom().store(false, std::memory_order_relaxed);
+                    // (PlayStation All-Stars on a 4 GB iPhone ran at 120-140 MiB left for minutes, then iOS
+                    // closed it loading the next match)
+                    const bool critical = gpu_memory::critical_headroom().load(std::memory_order_relaxed);
+                    if (!critical && memory_left < 256ull * 1024 * 1024) {
+                        gpu_memory::critical_headroom().store(true, std::memory_order_relaxed);
+                        LOG_WARN("Memory: {} MiB left, the texture and surface caches give memory back", memory_left >> 20);
+                    } else if (critical && memory_left > 512ull * 1024 * 1024) {
+                        gpu_memory::critical_headroom().store(false, std::memory_order_relaxed);
+                    }
                     // Getting close to the limit iOS closes the app at: guest memory the boot left in this
                     // app's own memory (no helper had room then) goes to the helpers now, 64 MiB at a time,
                     // where the game hasn't used it yet, so what it allocates next isn't counted against us
@@ -723,6 +735,7 @@ int main(int argc, char *argv[]) {
             const std::lock_guard<std::mutex> lock(g_audio_output_mutex);
             g_audio_output_allowed = false;
         }
+        savestate::set_pause_query(nullptr);
         g_session = nullptr;
         g_user_paused = false;
         renderer::vulkan::on_persistent_device_lost() = nullptr;

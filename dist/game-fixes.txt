@@ -77,6 +77,11 @@ PCSE00305 fast-cpu=off high-accuracy=off | Exact floating point: clean voice lin
 # change in play for its textures, so they are decoded as before. Leading guess, untested
 PCSE00383 high-accuracy=off native-pvrtc=off | High accuracy off (faster); compressed textures decoded as before v1.6.0
 PCSF00570 high-accuracy=off native-pvrtc=off | High accuracy off (faster); compressed textures decoded as before v1.6.0
+
+# Run Sackboy! Run!: scrambled, striped textures across the levels (iPhone 13, Vulkan). A mobile-made game
+# full of PVRTC textures; the colours are right but the texels sit in the wrong places, as a block order the
+# GPU's PVRTC reads differently would give. Decoded on the CPU as before v1.6.0. Leading guess, to confirm
+PCSA00490 native-pvrtc=off | Compressed textures decoded on the CPU (scrambled textures)
 # Soul Sacrifice Delta: the character on the customisation screen draws solid white (fast maths turning lighting into NaN, as Persona 4's white ground). Leading guess, untested
 PCSA00152 precise-math=on | Precise shader math: for the solid white character on the customisation screen
 PCSF00532 precise-math=on | Precise shader math: for the solid white character on the customisation screen

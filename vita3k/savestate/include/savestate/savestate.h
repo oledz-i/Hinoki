@@ -31,6 +31,7 @@
 #include <util/fs.h>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -67,5 +68,11 @@ Result restore(EmuEnvState &emuenv, const fs::path &path);
 
 // Whether a save is in progress (the game menu waits for it)
 bool busy();
+
+// Whether the session wants the game paused right now (the player's pause, the game menu). A save
+// lets the game run for a moment and then puts that back; the session can change meanwhile (the
+// quick menu closes while it saves), so the answer is asked for at the end. Without one, the pause
+// state from the save's start comes back
+void set_pause_query(std::function<bool()> query);
 
 } // namespace savestate

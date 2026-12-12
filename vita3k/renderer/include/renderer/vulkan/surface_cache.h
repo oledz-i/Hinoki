@@ -47,6 +47,8 @@ enum struct SurfaceTiling {
 };
 
 struct SurfaceCacheInfo {
+    // the last frame that drew into it or read it (release_stale_surfaces)
+    uint64_t last_frame_used = 0;
     vkutil::Image texture;
     SurfaceTiling tiling;
     // for d32s8 surfaces, this is the size of the depth part
@@ -237,6 +239,9 @@ public:
 
     explicit VKSurfaceCache(VKState &state);
     void cleanup();
+    // Very little memory left: surfaces no frame drew into or read for min_age frames go (their memory
+    // back to iOS; a game that uses one again gets it made anew). Returns how many went
+    uint32_t release_stale_surfaces(uint64_t min_age);
 
     SurfaceRetrieveResult retrieve_color_surface_for_framebuffer(MemState &mem, SceGxmColorSurface *color);
     std::optional<TextureLookupResult> retrieve_color_surface_as_texture(const SceGxmTexture &texture, const SceGxmColorBaseFormat base_format, TextureViewport *texture_viewport, bool base_level_only);

@@ -25,6 +25,7 @@
 #include <renderer/functions.h>
 #include <shader/spirv_recompiler.h>
 
+#include <util/gpu_memory.h>
 #include <util/log.h>
 #include <util/overloaded.h>
 
@@ -818,6 +819,20 @@ void new_frame(VKContext &context) {
 
     state.frame_timestamp++;
     state.current_frame_idx = state.frame_timestamp % MAX_FRAMES_RENDERING;
+    // Very little memory left (util/gpu_memory.h): every 2 s or so, surfaces unused for 10 s go
+    {
+        static uint64_t last_trim = 0;
+        if (state.frame_timestamp < last_trim)
+            last_trim = 0; // a new game
+        if (gpu_memory::critical_headroom().load(std::memory_order_relaxed) && state.frame_timestamp - last_trim > 120) {
+            last_trim = state.frame_timestamp;
+            if (const uint32_t released = state.surface_cache.release_stale_surfaces(600)) {
+                static int logged = 0;
+                if (logged++ < 8)
+                    LOG_INFO("Memory is very low: released {} surfaces no frame used for 10 seconds", released);
+            }
+        }
+    }
     // what the texture cache's memory budget uses to tell the textures in use from the idle ones
     state.texture_cache.current_frame = state.frame_timestamp;
 

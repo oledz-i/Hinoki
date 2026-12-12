@@ -918,7 +918,10 @@ void TextureCache::keep_within_budget(const TextureCacheInfo *keep) {
         LOG_INFO("Texture cache: memory is low, its budget is now {} MiB ({} MiB in {} textures)", memory_budget >> 20, memory_used >> 20, textures_held);
     }
 
-    const uint64_t effective_budget = gpu_memory::low_headroom().load(std::memory_order_relaxed)
+    // (very little memory left: 128 MiB, only textures no recent frame used go)
+    const uint64_t effective_budget = gpu_memory::critical_headroom().load(std::memory_order_relaxed)
+        ? std::min<uint64_t>(memory_budget, 128ull * 1024 * 1024)
+        : gpu_memory::low_headroom().load(std::memory_order_relaxed)
         ? std::min<uint64_t>(memory_budget, 384ull * 1024 * 1024)
         : memory_budget;
     if (memory_used > effective_budget) {

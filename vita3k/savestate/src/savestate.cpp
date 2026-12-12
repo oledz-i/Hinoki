@@ -48,8 +48,10 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <functional>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -387,6 +389,16 @@ std::vector<mem_snapshot::Allocation> content_ranges(const MemState &mem, const 
     return ranges;
 }
 
+std::mutex pause_query_mutex;
+std::function<bool()> pause_query;
+
+std::optional<bool> current_pause_wanted() {
+    const std::lock_guard lock(pause_query_mutex);
+    if (!pause_query)
+        return std::nullopt;
+    return pause_query();
+}
+
 // Lets the game go again however save() ends
 struct Release {
     EmuEnvState &emuenv;
@@ -399,10 +411,14 @@ struct Release {
         resumed = true;
         KernelState &kernel = emuenv.kernel;
         kernel.snapshot_boundary_armed = false;
-        // The pause the player asked for comes back before the threads are let go
-        kernel.set_threads_paused(threads_were_paused);
+        // The pause the player wants now comes back before the threads are let go. Putting back the
+        // pause from the save's start froze games: a quick save from the game menu closes the menu
+        // (unpausing the session) while the state is written, then the old "paused" came back and the
+        // threads never ran again (Resident Evil Revelations 2, frozen right after a save)
+        const std::optional<bool> wanted = current_pause_wanted();
+        kernel.set_threads_paused(wanted.value_or(threads_were_paused));
         kernel.set_snapshot_hold(false, false);
-        emuenv.renderer->paused = renderer_was_paused;
+        emuenv.renderer->paused = wanted.value_or(renderer_was_paused);
         kernel.snapshot_active = false;
     }
     ~Release() {
@@ -415,6 +431,11 @@ struct Release {
 
 bool busy() {
     return saving.load();
+}
+
+void set_pause_query(std::function<bool()> query) {
+    const std::lock_guard lock(pause_query_mutex);
+    pause_query = std::move(query);
 }
 
 Result save(EmuEnvState &emuenv, const fs::path &path, const std::string &build) {
