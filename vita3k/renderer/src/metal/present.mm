@@ -350,11 +350,9 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     }
     state.update_overlays();
     bool has_overlays = false;
-    bool dialog_visible = false;
     if (state.overlay_manager) {
         const std::shared_lock lock(*state.overlay_manager);
         has_overlays = state.overlay_manager->has_visible();
-        dialog_visible = has_overlays && state.overlay_manager->get<overlay::common_dialog_overlay>() != nullptr;
     }
     if (!frame.base && !has_overlays && !presenter.drew_overlay)
         return;
@@ -504,6 +502,7 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     const unsigned refresh_hz = std::clamp(presentation::refresh_hz().load(std::memory_order_relaxed), 60u, 120u);
     const unsigned target_hz = presentation::metal_target_hz().load(std::memory_order_relaxed);
     // Keep interactive dialog redraws independent from the game's motion history.
+    const bool dialog_visible = has_overlays && state.overlay_manager->get<overlay::common_dialog_overlay>() != nullptr;
     const bool generation_enabled = vulkan::frame_generation_enabled().load(std::memory_order_relaxed)
         && !presentation::low_latency().load(std::memory_order_relaxed);
     const bool generation_on = !booting && !dialog_visible && generation_enabled;
