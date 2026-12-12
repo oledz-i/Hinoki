@@ -297,7 +297,8 @@ struct MetalTextureCacheImpl {
 class MetalFrameGenerator {
 public:
     explicit MetalFrameGenerator(MetalStateImpl &impl);
-    bool ready() const { return ok; }
+    ~MetalFrameGenerator();
+    bool ready() const { return dispatch_group_wait(warmup, DISPATCH_TIME_NOW) == 0 && ok; }
     // notes a new game frame; how many in-between frames fit the pace (see the Vulkan renderer)
     unsigned new_frame(std::chrono::steady_clock::time_point now, unsigned refresh_hz, unsigned target_hz);
     // Keeps the frame and makes up to three in-between frames, in showing order.
@@ -312,6 +313,9 @@ public:
 
 private:
     MetalStateImpl &impl;
+    dispatch_group_t warmup = dispatch_group_create();
+    void compile_kernels();
+    id<MTLComputePipelineState> midpoint = nil;
     bool ok = false;
     id<MTLComputePipelineState> prepare = nil, luma = nil, motion = nil, smooth = nil, synth = nil, diff = nil;
     id<MTLSamplerState> sampler = nil;
@@ -333,6 +337,7 @@ private:
     unsigned phases = 1;
     double slot_credit = 0.0;
     unsigned previous_target = 0;
+    unsigned steady_pairs = 0;
     unsigned frames_without_slots = 0;
     unsigned allocation_backoff = 0;
     unsigned intermediate_backoff = 0;
@@ -404,6 +409,7 @@ struct Presenter {
     std::array<id<MTLTexture>, screen_count> screens{};
     std::shared_ptr<ScreenSlots> screen_slots;
     dispatch_queue_t present_queue = nil;
+    id<MTLCommandQueue> copy_queue = nil;
     void present_async(MetalStateImpl &impl, id<MTLCommandBuffer> producer, size_t slot, bool generated, bool synthetic, double after);
     void drain_presentations();
 

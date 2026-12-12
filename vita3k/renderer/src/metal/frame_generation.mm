@@ -15,8 +15,8 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
-// Frame generation for the Metal renderer: the Vulkan renderer's (renderer/vulkan/frame_generation.cpp),
-// same shaders (fg_*.comp, translated to Metal by SPIRV-Cross), same pacing, on Metal compute.
+// Vita Metal interpolation. Native block matching and midpoint synthesis with
+// the shared SPIRV-Cross compute shaders available as a compatibility path.
 
 #include "metal_impl.h"
 #include "msl_translate.h"
@@ -63,9 +63,168 @@ std::vector<uint32_t> read_spirv(const fs::path &path) {
     if (!file)
         return {};
     std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    std::vector<uint32_t> words(bytes.size() / 4);
+    if (bytes.empty() || bytes.size() % sizeof(uint32_t))
+        return {};
+    std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
     memcpy(words.data(), bytes.data(), words.size() * 4);
     return words;
+}
+
+// A workgroup covers 32x32 luma texels. Cache the older image once, including
+// the 18-texel search halo and a guard for the subpixel fit. No device reads
+// in the candidate loop. The translated kernels remain the fallback.
+static const char *vita_motion_source = R"msl(
+#include <metal_stdlib>
+using namespace metal;
+
+struct MotionParams {
+    int2 origin, src, tex, dst;
+    float4 p;
+};
+
+inline float score(threadgroup const half *tile, int index, thread const half4 *blockRows) {
+    float sum = 0.0f;
+    for (int y = 0; y < 4; ++y) {
+        int i = index + 72 * y;
+        half4 row = half4(tile[i], tile[i + 1], tile[i + 2], tile[i + 3]);
+        sum += dot(float4(abs(row - blockRows[y])), float4(0.0625f));
+    }
+    return sum;
+}
+
+inline float refine(float minusCost, float centerCost, float plusCost) {
+    float curve = minusCost + plusCost - 2.0f * centerCost;
+    if (curve <= 0.001f || centerCost > min(minusCost, plusCost))
+        return 0.0f;
+    return clamp(0.5f * (minusCost - plusCost) / curve, -0.5f, 0.5f);
+}
+
+kernel void vita_match(texture2d<half, access::read> older [[texture(0)]],
+                       texture2d<half, access::read> newer [[texture(1)]],
+                       texture2d<half, access::read> parent [[texture(2)]],
+                       texture2d<half, access::write> dst [[texture(3)]],
+                       constant MotionParams &pc [[buffer(0)]],
+                       uint2 gid [[thread_position_in_grid]],
+                       uint2 tid [[thread_position_in_threadgroup]]) {
+    threadgroup half tile[72 * 72];
+    int2 base = int2(gid - tid) * 4 - 20;
+    for (int i = int(tid.y * 8 + tid.x); i < 72 * 72; i += 64) {
+        int2 pixel = clamp(base + int2(i % 72, i / 72), int2(0), pc.src - 1);
+        tile[i] = older.read(uint2(pixel)).r;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (any(int2(gid) >= pc.dst))
+        return;
+
+    int2 origin = int2(gid) * 4;
+    int home = (int(tid.y) * 4 + 20) * 72 + int(tid.x) * 4 + 20;
+    half4 blockRows[4];
+    for (int y = 0; y < 4; ++y) {
+        half4 row;
+        for (int x = 0; x < 4; ++x)
+            row[x] = newer.read(uint2(min(origin + int2(x, y), pc.src - 1))).r;
+        blockRows[y] = row;
+    }
+    float sad = score(tile, home, blockRows);
+    float best = sad;
+    int2 shift = int2(0);
+    bool fine = pc.p.y > 0.5f;
+    // Every nonzero integer displacement pays at least the one-pixel penalty.
+    if (best > pc.p.z) {
+        int2 centers[6];
+        centers[0] = int2(0);
+        int count = 1;
+        if (fine) {
+            int2 limit = int2(parent.get_width(), parent.get_height()) - 1;
+            const int2 neighbors[5] = {int2(0), int2(1,0), int2(-1,0), int2(0,1), int2(0,-1)};
+            for (int i = 0; i < 5; ++i) {
+                int2 pt = clamp(int2(gid) / 2 + neighbors[i], int2(0), limit);
+                int2 center = clamp(int2(round(float2(parent.read(uint2(pt)).xy) * 2.0f)), int2(-16), int2(16));
+                bool seen = false;
+                for (int j = 0; j < count; ++j)
+                    seen = seen || all(centers[j] == center);
+                if (!seen)
+                    centers[count++] = center;
+            }
+        }
+        int radius = min(int(pc.p.x), fine ? 2 : 8);
+        for (int c = 0; c < count; ++c) {
+            for (int y = -radius; y <= radius; ++y) {
+                for (int x = -radius; x <= radius; ++x) {
+                    int2 v = centers[c] + int2(x,y);
+                    float penalty = pc.p.z * length(float2(v));
+                    if (penalty >= best || all(v == int2(0)))
+                        continue;
+                    float cost = score(tile, home + v.x + 72 * v.y, blockRows);
+                    if (cost + penalty < best) {
+                        best = cost + penalty;
+                        sad = cost;
+                        shift = v;
+                    }
+                }
+            }
+        }
+    }
+    float2 flow = float2(shift);
+    if (fine && sad > 0.001f && sad < 0.12f) {
+        int i = home + shift.x + 72 * shift.y;
+        flow.x += refine(score(tile, i - 1, blockRows), sad, score(tile, i + 1, blockRows));
+        flow.y += refine(score(tile, i - 72, blockRows), sad, score(tile, i + 72, blockRows));
+    }
+    dst.write(half4(half2(flow), half(sad), 0.0h), gid);
+}
+
+// The vector field lives on the newer frame. Reproject it to the midpoint,
+// rejecting unreliable matches, disocclusions and motion across fixed UI.
+kernel void vita_midpoint(texture2d<float> older [[texture(0)]],
+                          texture2d<float> newer [[texture(1)]],
+                          texture2d<float> field [[texture(2)]],
+                          texture2d<float, access::write> dst [[texture(3)]],
+                          constant MotionParams &pc [[buffer(0)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    if (any(int2(gid) >= pc.dst))
+        return;
+    constexpr sampler linearFilter(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 uv = (float2(gid) + 0.5f) / float2(pc.dst);
+    float3 current = newer.sample(linearFilter, uv).rgb;
+    float3 m = field.sample(linearFilter, uv).xyz;
+    if (m.z >= pc.p.w || dot(m.xy, m.xy) < 0.0001f) {
+        dst.write(float4(current, 1.0f), gid);
+        return;
+    }
+    float2 halfStep = 0.5f / pc.p.xy;
+    float3 projected = field.sample(linearFilter, uv - m.xy * halfStep).xyz;
+    float2 delta = projected.xy * halfStep;
+    float2 edge = min(uv, 1.0f - uv);
+    if (any(abs(delta) > edge) || projected.z >= pc.p.w) {
+        dst.write(float4(current, 1.0f), gid);
+        return;
+    }
+    float3 a = older.sample(linearFilter, uv + delta).rgb;
+    float3 b = newer.sample(linearFilter, uv - delta).rgb;
+    float3 previous = older.sample(linearFilter, uv).rgb;
+    float agreement = 1.0f - smoothstep(0.08f, 0.30f, length(a - b));
+    float trust = 1.0f - smoothstep(pc.p.z, pc.p.w, max(m.z, projected.z));
+    float consistency = 1.0f - smoothstep(1.0f, 4.0f, length(m.xy - projected.xy));
+    float3 midpoint = (a + b) * 0.5f;
+    float fixedPixel = (1.0f - smoothstep(0.005f, 0.035f, length(previous - current)))
+                     * smoothstep(0.05f, 0.20f, length(midpoint - current));
+    float weight = agreement * trust * consistency * (1.0f - fixedPixel);
+    dst.write(float4(mix(current, midpoint, weight), 1.0f), gid);
+}
+)msl";
+
+static id<MTLComputePipelineState> native_kernel(id<MTLDevice> device, id<MTLLibrary> library, NSString *name) {
+    id<MTLFunction> function = [library newFunctionWithName:name];
+    if (!function)
+        return nil;
+    NSError *error = nil;
+    id<MTLComputePipelineState> result = [device newComputePipelineStateWithFunction:function error:&error];
+    if (!result || result.maxTotalThreadsPerThreadgroup < group * group) {
+        LOG_WARN("Metal: unable to use {}: {}", name.UTF8String, error ? error.localizedDescription.UTF8String : "threadgroup limit");
+        return nil;
+    }
+    return result;
 }
 
 } // namespace
@@ -94,9 +253,34 @@ id<MTLComputePipelineState> MetalFrameGenerator::make_kernel(const char *name) {
 
 MetalFrameGenerator::MetalFrameGenerator(MetalStateImpl &impl)
     : impl(impl) {
+    // Keep the first real frames flowing during shader translation and compilation.
+    dispatch_group_async(warmup, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            this->compile_kernels();
+        }
+    });
+}
+
+MetalFrameGenerator::~MetalFrameGenerator() {
+    dispatch_group_wait(warmup, DISPATCH_TIME_FOREVER);
+}
+
+void MetalFrameGenerator::compile_kernels() {
+    NSError *error = nil;
+    NSURL *compiled = [[NSBundle mainBundle] URLForResource:@"VitaMotion" withExtension:@"metallib"];
+    id<MTLLibrary> library = compiled ? [impl.device newLibraryWithURL:compiled error:&error] : nil;
+    if (!library)
+        library = [impl.device newLibraryWithSource:[NSString stringWithUTF8String:vita_motion_source] options:nil error:&error];
+    if (library) {
+        motion = native_kernel(impl.device, library, @"vita_match");
+        midpoint = native_kernel(impl.device, library, @"vita_midpoint");
+    } else {
+        LOG_WARN("Metal: using translated motion kernels: {}", error ? error.localizedDescription.UTF8String : "no library");
+    }
     prepare = make_kernel("fg_prepare.comp.spv");
     luma = make_kernel("fg_luma.comp.spv");
-    motion = make_kernel("fg_motion.comp.spv");
+    if (!motion)
+        motion = make_kernel("fg_motion.comp.spv");
     smooth = make_kernel("fg_smooth.comp.spv");
     synth = make_kernel("fg_synth.comp.spv");
     if (!prepare || !luma || !motion || !smooth || !synth) {
@@ -167,6 +351,7 @@ void MetalFrameGenerator::reset() {
     phases = 1;
     slot_credit = 0.0;
     previous_target = 0;
+    steady_pairs = 0;
     frames_without_slots = 0;
     static_pairs = 0;
     diff_pending = false;
@@ -182,6 +367,7 @@ unsigned MetalFrameGenerator::new_frame(std::chrono::steady_clock::time_point no
     repeat_current = false;
     if (discontinuity) {
         history_valid = false;
+        steady_pairs = 0;
         slot_credit = 0.0;
         static_pairs = 0;
         diff_pending = false;
@@ -201,6 +387,24 @@ unsigned MetalFrameGenerator::new_frame(std::chrono::steady_clock::time_point no
         slot_credit = 0.0;
         return starting || refresh_hz < 100 ? 1 : phases;
     }
+    // A ~30 Hz game on a 60 Hz output needs one midpoint per pair. A missed
+    // tick or a catch-up burst must not leak extra credit into the following pairs.
+    const bool sixty = std::min(target_hz ? target_hz : refresh_hz, refresh_hz) == 60;
+    const bool locked = sixty && steady_pairs >= 3;
+    if (locked && (dt > 52.0 || dt < 15.0)) {
+        steady_pairs = 0;
+        slot_credit = 0.0;
+        history_valid = false;
+        static_pairs = 0;
+        diff_pending = false;
+        return 0;
+    }
+    if (sixty && dt >= 28.0 && dt <= 39.0)
+        steady_pairs = std::min(steady_pairs + 1, 6u);
+    else if (!sixty || dt < 22.0 || dt > 46.0)
+        steady_pairs = 0;
+    else if (steady_pairs)
+        --steady_pairs;
     const double sample = interval_ms == 0.0 ? dt : std::clamp(dt, interval_ms * 0.5, interval_ms * 2.0);
     interval_ms = interval_ms == 0.0 ? dt : interval_ms * 0.9 + sample * 0.1;
 
@@ -224,8 +428,13 @@ unsigned MetalFrameGenerator::new_frame(std::chrono::steady_clock::time_point no
             slot_credit = 0.0;
             return 0;
         }
-        if (!target_hz)
+        if (!target_hz && steady_pairs < 3)
             return phases;
+    }
+
+    if (steady_pairs >= 3 && interval_ms >= 30.0 && interval_ms <= 37.0) {
+        slot_credit = 0.0;
+        return 1;
     }
 
     // Explicit targets use the same fractional cadence in both modes. In particular,
@@ -440,7 +649,7 @@ bool MetalFrameGenerator::synthesize(id<MTLCommandBuffer> buffer, unsigned phase
     params.p[1] = static_cast<float>(l1_h);
     params.p[2] = trust_from;
     params.p[3] = trust_until;
-    dispatch(encoder, synth, { hist[1 - newest], hist[newest], field2 }, intermediate, hist_w, hist_h, &params);
+    dispatch(encoder, count == 1 && midpoint ? midpoint : synth, { hist[1 - newest], hist[newest], field2 }, intermediate, hist_w, hist_h, &params);
     [encoder endEncoding];
     return true;
 }

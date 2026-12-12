@@ -44,6 +44,27 @@ void run(int input, int hz, int target, int expected, bool jitter = false) {
     g.new_frame(now, hz, target);
     assert(!g.history_valid && !g.static_pairs && !g.diff_pending);
 }
+void check_pairs(unsigned refresh, unsigned target, bool continuous) {
+    vulkan::continuous = continuous;
+    MetalFrameGenerator g;
+    auto now = std::chrono::steady_clock::now();
+    auto step = [&](int us) {
+        now += std::chrono::microseconds(us);
+        return g.new_frame(now, refresh, target);
+    };
+    for (int i = 0; i < 60; ++i) step(33333);
+    for (int i = 0; i < 900; ++i)
+        assert(step(i % 2 ? 29333 : 37333) == 1);
+    for (int gap : {66667, 9000, 110000}) {
+        g.history_valid = true;
+        assert(step(gap) == 0 && !g.history_valid);
+        for (int i = 0; i < 30; ++i) assert(step(33333) == 1);
+    }
+    for (int i = 0; i < 120; ++i) {
+        unsigned slots = step(16667);
+        if (i > 60) assert(slots == 0);
+    }
+}
 int main() {
     for (bool jitter : {false, true}) {
         run(30,60,60,60,jitter);
@@ -65,7 +86,12 @@ int main() {
         run(30,120,120,120,jitter);
         run(24,60,60,60,jitter);
     }
-    std::cout << "28 Metal cadence cases passed\\n";
+    for (bool continuous : {false, true}) {
+        check_pairs(60,0,continuous);
+        check_pairs(60,60,continuous);
+        check_pairs(120,60,continuous);
+    }
+    std::cout << "28 cadence and 6 Vita midpoint sequences passed\\n";
 }
 """
 with tempfile.TemporaryDirectory() as temp:

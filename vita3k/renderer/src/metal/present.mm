@@ -95,6 +95,9 @@ bool Presenter::init(MetalStateImpl &impl) {
     for (auto &slot : frames_in_flight)
         slot = dispatch_semaphore_create(1);
     screen_slots = std::make_shared<ScreenSlots>();
+    // The worker waits for the producer and owns its slot until copy completion.
+    // Do not queue the final display copy behind the next frame's guest commands.
+    copy_queue = [impl.device newCommandQueueWithMaxCommandBufferCount:screen_count + 1];
     present_queue = dispatch_queue_create("Vita Metal presentation",
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     return pipeline && pipeline_rgba && init_overlay_pipeline(impl, layer ? layer.pixelFormat : MTLPixelFormatBGRA8Unorm);
@@ -125,9 +128,16 @@ void Presenter::ScreenSlots::skip(size_t index, bool generated) {
 void Presenter::drain_presentations() {
     if (present_queue)
         dispatch_sync(present_queue, ^{});
+    if (copy_queue) {
+        id<MTLCommandBuffer> fence = [copy_queue commandBuffer];
+        [fence commit];
+        [fence waitUntilCompleted];
+    }
 }
 
 void Presenter::cleanup() {
+    frame_gen.reset();
+    copy_queue = nil;
     screen_slots.reset();
     screens = {};
     memory_frames = {};
@@ -155,7 +165,7 @@ static void draw_picture(id<MTLRenderCommandEncoder> encoder, id<MTLRenderPipeli
 void Presenter::present_async(MetalStateImpl &impl, id<MTLCommandBuffer> producer, size_t slot, bool generated, bool synthetic, double after) {
     id<MTLTexture> screen = screens[slot];
     CAMetalLayer *target_layer = layer;
-    id<MTLCommandQueue> target_queue = impl.queue;
+    id<MTLCommandQueue> target_queue = copy_queue ? copy_queue : impl.queue;
     id<MTLRenderPipelineState> copy_pipeline = pipeline;
     id<MTLSamplerState> copy_nearest = nearest;
     id<MTLSamplerState> copy_linear = linear;
@@ -494,9 +504,9 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
         && !presentation::low_latency().load(std::memory_order_relaxed);
     const bool generation_on = !dialog_visible && generation_enabled;
     const bool allowed = source_time != std::chrono::steady_clock::time_point{} && source_time > presenter.last_source_time;
+    if (source && generation_on && !presenter.frame_gen)
+        presenter.frame_gen = std::make_unique<MetalFrameGenerator>(impl);
     if (source && source_settled && generation_on && allowed) {
-        if (!presenter.frame_gen)
-            presenter.frame_gen = std::make_unique<MetalFrameGenerator>(impl);
         if (presenter.frame_gen->ready()) {
             presenter.last_source_time = source_time;
             slots = presenter.frame_gen->new_frame(source_time, refresh_hz, target_hz);
@@ -557,7 +567,11 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
         }
         if (texture && metalfx) {
             const bool different_size = generated && (part_w != width || part_h != height);
-            id<MTLTexture> upscaled = generated && !interpolated && texture == previous_generated ? previous_upscaled
+            // A repeated frame is the unmodified current history image. Reuse its
+            // MetalFX result for the real frame on the same ordered render queue.
+            const bool current_history = !generated && previous_generated && part_w == previous_generated.width && part_h == previous_generated.height;
+            const bool reuse = !interpolated && previous_upscaled && (texture == previous_generated || current_history);
+            id<MTLTexture> upscaled = reuse ? previous_upscaled
                 : upscale(impl, command_buffer, texture, part_y, part_w, part_h, out_w, out_h, different_size);
             if (generated) {
                 previous_generated = texture;

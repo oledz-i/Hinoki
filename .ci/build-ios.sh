@@ -27,6 +27,21 @@ if [[ -e "${glsl_sources[0]}" ]]; then
     echo "Compiled ${#glsl_sources[@]} frame generation shaders"
 fi
 
+# Precompile the Vita interpolator when the optional Metal toolchain is installed.
+# A source build on the device remains available to Xcode installations without it.
+vita_fx="$(mktemp -d)"
+printf '#include <metal_stdlib>\n' > "$vita_fx/probe.metal"
+if xcrun -sdk iphoneos metal -c "$vita_fx/probe.metal" -o "$vita_fx/probe.air" >/dev/null 2>&1; then
+    sed -n '/^static const char \*vita_motion_source = R"msl(/,/^)msl";/p' \
+        "$repo_root/vita3k/renderer/src/metal/frame_generation.mm" | sed '1d;$d' > "$vita_fx/motion.metal"
+    grep -q 'kernel void vita_midpoint' "$vita_fx/motion.metal"
+    xcrun -sdk iphoneos metal -std=ios-metal2.4 -mios-version-min=16.0 -c "$vita_fx/motion.metal" -o "$vita_fx/motion.air"
+    xcrun -sdk iphoneos metallib "$vita_fx/motion.air" -o "$vita_fx/VitaMotion.metallib"
+    echo "Compiled Vita Metal motion and midpoint kernels"
+else
+    echo "Metal compiler unavailable, using runtime Vita shader compilation"
+fi
+
 # Results of CMake's feature checks from an earlier build (see ios.yml). With the Xcode generator
 # every check is a slow try-compile, so reusing them cuts configuring from ~10 minutes to seconds.
 seed="${CMAKE_CHECKS_SEED:-}"
@@ -100,6 +115,10 @@ if [[ -z "$app_path" ]]; then
     exit 1
 fi
 echo "Built: $app_path"
+rm -f "$app_path/VitaMotion.metallib"
+if [[ -s "$vita_fx/VitaMotion.metallib" ]]; then
+    cp "$vita_fx/VitaMotion.metallib" "$app_path/"
+fi
 
 # ---- RAM helper extension (V3KRamHelper.appex) ----
 # CMake embeds it in PlugIns; copy it there if this Xcode didn't
