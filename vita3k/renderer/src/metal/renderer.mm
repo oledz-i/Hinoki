@@ -216,13 +216,6 @@ bool MetalState::init() {
 
 void MetalState::late_init(const Config &cfg, const std::string_view game_id, MemState &mem) {
     this->mem = &mem;
-    // Use the original presentation queue for Gravity Rush and let its opening
-    // frames finish before enabling post-processing on this Metal session.
-    if (game_id == "PCSA00011" || game_id == "PCSF00024") {
-        impl->presenter.copy_queue = nil;
-        impl->presenter.boot_frames_remaining = 60;
-        LOG_INFO("Metal: using Gravity Rush startup compatibility");
-    }
     mapping_method = MappingMethod::Disabled;
     features.enable_memory_mapping = false;
     if (cfg.current_config.memory_mapping != "disabled")

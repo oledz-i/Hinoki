@@ -364,23 +364,24 @@ final class LibraryModel: ObservableObject {
             settings.performanceOverlay = false
         }
         // Renderer: Vulkan through MoltenVK, or the native Metal one (global setting, per-game override)
-        let rescue = VitaRecovery.pending[app.titleId]
-        let chosen = Renderer.effective(for: app.titleId)
-        let backend = rescue == .alternate ? (chosen == "metal" ? "vulkan" : "metal") : chosen
-        setenv("V3K_RENDERER", backend, 1)
-        setenv("HINOKI_RECOVERY", rescue == nil ? "" : app.titleId, 1)
+        setenv("V3K_RENDERER", Renderer.effective(for: app.titleId), 1)
         // Per-game "Precise shader math" (read by the renderer when the game starts)
         setenv("V3K_PRECISE_SHADER_MATH", UserDefaults.standard.bool(forKey: "v3k.preciseMath.\(app.titleId)") ? "1" : "0", 1)
         // Per-game "Vertex realignment" (on unless the player turned it off for this game)
         setenv("V3K_VERTEX_REALIGN_USER_OFF", UserDefaults.standard.bool(forKey: "v3k.vertexRealignOff.\(app.titleId)") ? "1" : "0", 1)
         // Per-game frame generation (the game menu can change it while playing)
         FrameGeneration.apply(for: app.titleId)
-        let profile: GamePerformanceProfile = rescue == nil ? GamePerformanceProfile.current(for: app) : .custom
+        let profile = GamePerformanceProfile.current(for: app)
         VitaSession.performanceProfile = profile
         setenv("HINOKI_VITA_PROFILE", profile.rawValue, 1)
         if profile != .custom {
             v3k_set_frame_generation_continuous(profile == .smooth)
             v3k_set_frame_generation(profile == .smooth)
+        }
+        // Match the core's compatibility profiles for Gravity Rush and Madden.
+        // This only affects the current launch and leaves the saved preference intact.
+        if ["PCSA00011", "PCSF00024", "PCSE00084"].contains(app.titleId) {
+            v3k_set_frame_generation(false)
         }
         let pstv = UserDefaults.standard.integer(forKey: "v3k.pstv.\(app.titleId)")
         setenv("V3K_PSTV_GAME", pstv == 1 ? "1" : pstv == 2 ? "0" : "", 1)
@@ -394,11 +395,7 @@ final class LibraryModel: ObservableObject {
         } else {
             v3k_savestate_restore_on_launch(nil)
         }
-        if rescue != nil {
-            v3k_set_frame_generation(false)
-            VitaRecovery.pending.removeValue(forKey: app.titleId)
-        }
-        setenv("V3K_VITA_SKIP_MODS", (skipMods || rescue != nil) ? "1" : "0", 1)
+        setenv("V3K_VITA_SKIP_MODS", skipMods ? "1" : "0", 1)
         VitaSession.appVersion = app.version
         VitaSession.gamePath = app.folder
         VitaSession.title = app.title

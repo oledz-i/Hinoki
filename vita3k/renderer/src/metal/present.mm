@@ -95,9 +95,6 @@ bool Presenter::init(MetalStateImpl &impl) {
     for (auto &slot : frames_in_flight)
         slot = dispatch_semaphore_create(1);
     screen_slots = std::make_shared<ScreenSlots>();
-    // The worker waits for the producer and owns its slot until copy completion.
-    // Do not queue the final display copy behind the next frame's guest commands.
-    copy_queue = [impl.device newCommandQueueWithMaxCommandBufferCount:screen_count + 1];
     present_queue = dispatch_queue_create("Vita Metal presentation",
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     return pipeline && pipeline_rgba && init_overlay_pipeline(impl, layer ? layer.pixelFormat : MTLPixelFormatBGRA8Unorm);
@@ -128,16 +125,9 @@ void Presenter::ScreenSlots::skip(size_t index, bool generated) {
 void Presenter::drain_presentations() {
     if (present_queue)
         dispatch_sync(present_queue, ^{});
-    if (copy_queue) {
-        id<MTLCommandBuffer> fence = [copy_queue commandBuffer];
-        [fence commit];
-        [fence waitUntilCompleted];
-    }
 }
 
 void Presenter::cleanup() {
-    frame_gen.reset();
-    copy_queue = nil;
     screen_slots.reset();
     screens = {};
     memory_frames = {};
@@ -165,7 +155,7 @@ static void draw_picture(id<MTLRenderCommandEncoder> encoder, id<MTLRenderPipeli
 void Presenter::present_async(MetalStateImpl &impl, id<MTLCommandBuffer> producer, size_t slot, bool generated, bool synthetic, double after) {
     id<MTLTexture> screen = screens[slot];
     CAMetalLayer *target_layer = layer;
-    id<MTLCommandQueue> target_queue = copy_queue ? copy_queue : impl.queue;
+    id<MTLCommandQueue> target_queue = impl.queue;
     id<MTLRenderPipelineState> copy_pipeline = pipeline;
     id<MTLSamplerState> copy_nearest = nearest;
     id<MTLSamplerState> copy_linear = linear;
@@ -237,15 +227,8 @@ static id<MTLTexture> upscale(MetalStateImpl &impl, id<MTLCommandBuffer> command
             LOG_INFO("Metal: MetalFX is not available on this GPU");
             return nil;
         }
-        const bool same_size = entry.scaler_in_w == width && entry.scaler_in_h == height
-            && entry.scaler_out_w == out_w && entry.scaler_out_h == out_h;
-        if (same_size && entry.retry_after) {
-            --entry.retry_after;
-            return nil;
-        }
         if (entry.scaler_in_w != width || entry.scaler_in_h != height
-            || entry.scaler_out_w != out_w || entry.scaler_out_h != out_h || !entry.scaler) {
-            entry.retry_after = 0;
+            || entry.scaler_out_w != out_w || entry.scaler_out_h != out_h) {
             MTLFXSpatialScalerDescriptor *descriptor = [MTLFXSpatialScalerDescriptor new];
             descriptor.inputWidth = width;
             descriptor.inputHeight = height;
@@ -262,7 +245,6 @@ static id<MTLTexture> upscale(MetalStateImpl &impl, id<MTLCommandBuffer> command
             entry.scaler_output = nil;
             entry.scaler = [descriptor newSpatialScalerWithDevice:impl.device];
             if (!entry.scaler) {
-                entry.retry_after = 300;
                 LOG_WARN("Metal: MetalFX refused a {}x{} to {}x{} scaler", width, height, out_w, out_h);
                 return nil;
             }
@@ -271,7 +253,6 @@ static id<MTLTexture> upscale(MetalStateImpl &impl, id<MTLCommandBuffer> command
             output.storageMode = MTLStorageModePrivate;
             entry.scaler_output = [impl.device newTextureWithDescriptor:output];
             if (!entry.scaler_output) {
-                entry.retry_after = 60;
                 entry.scaler = nil;
                 return nil;
             }
@@ -293,10 +274,8 @@ static id<MTLTexture> upscale(MetalStateImpl &impl, id<MTLCommandBuffer> command
                 descriptor.usage = required | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
                 descriptor.storageMode = MTLStorageModePrivate;
                 entry.scaler_input = [impl.device newTextureWithDescriptor:descriptor];
-                if (!entry.scaler_input) {
-                    entry.retry_after = 60;
+                if (!entry.scaler_input)
                     return nil;
-                }
             }
 
             // Crop or normalize the format and swizzle only when MetalFX requires it.
@@ -305,8 +284,6 @@ static id<MTLTexture> upscale(MetalStateImpl &impl, id<MTLCommandBuffer> command
             pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             pass.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> encoder = [command_buffer renderCommandEncoderWithDescriptor:pass];
-            if (!encoder)
-                return nil;
             const float tw = static_cast<float>(source.width), th = static_cast<float>(source.height);
             draw_picture(encoder, presenter.pipeline_rgba, source, presenter.nearest, 0.0f, offset_y / th, width / tw, (offset_y + height) / th);
             [encoder endEncoding];
@@ -387,8 +364,8 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
         constexpr float vita_aspect = static_cast<float>(DEFAULT_RES_WIDTH) / DEFAULT_RES_HEIGHT;
         const bool pixel_perfect = state.fullscreen_hd_res_pixel_perfect && state.fullscreen
             && !(drawable_w % DEFAULT_RES_WIDTH) && !(drawable_h % (DEFAULT_RES_HEIGHT - 4));
-        state.widescreen_x_scale = (state.widescreen_hack && !pixel_perfect && window_aspect > vita_aspect) ? vita_aspect / window_aspect : 1.0f;
-        if ((state.stretch_the_display_area || state.widescreen_x_scale < 1.0f) && !pixel_perfect && can_stretch(fb_w, fb_h)) {
+        state.widescreen_x_scale = (state.widescreen_hack && window_aspect > vita_aspect) ? vita_aspect / window_aspect : 1.0f;
+        if ((state.stretch_the_display_area || state.widescreen_hack) && !pixel_perfect && can_stretch(fb_w, fb_h)) {
             display.viewport_x = 0.0f;
             display.viewport_y = 0.0f;
             display.viewport_w = fb_w;
@@ -479,21 +456,7 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     const uint32_t out_w = static_cast<uint32_t>(std::lround(display.viewport_w));
     const uint32_t out_h = static_cast<uint32_t>(std::lround(display.viewport_h));
     const bool smooth = presenter.filter != "Nearest";
-    // During rotation or interactive resizing, use the normal sampler until the
-    // viewport settles instead of constructing a new MetalFX scaler every frame.
-    if (presenter.output_width != out_w || presenter.output_height != out_h) {
-        presenter.output_width = out_w;
-        presenter.output_height = out_h;
-        presenter.output_frames = 0;
-    }
-    if (presenter.output_frames < 3)
-        ++presenter.output_frames;
-    const bool booting = presenter.boot_frames_remaining != 0;
-    if (booting && source && new_source)
-        --presenter.boot_frames_remaining;
-    const bool metalfx = !booting && source_settled && presenter.output_frames >= 3 && presenter.filter == "MetalFX";
-    if (presenter.output_frames == 3 && (out_w <= width || out_h <= height) && source_settled && source && presenter.scalers[0].scaler)
-        presenter.scalers = {};
+    const bool metalfx = source_settled && presenter.filter == "MetalFX";
 
     // Frame generation: in-between frames made from the last two, shown before this one
     std::array<id<MTLTexture>, MetalFrameGenerator::max_generated> between{};
@@ -503,30 +466,23 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     const unsigned target_hz = presentation::metal_target_hz().load(std::memory_order_relaxed);
     // Keep interactive dialog redraws independent from the game's motion history.
     const bool dialog_visible = has_overlays && state.overlay_manager->get<overlay::common_dialog_overlay>() != nullptr;
-    const bool generation_enabled = vulkan::frame_generation_enabled().load(std::memory_order_relaxed)
-        && !presentation::low_latency().load(std::memory_order_relaxed);
-    const bool generation_on = !booting && !dialog_visible && generation_enabled;
-    const bool sixty_output = std::min(target_hz ? target_hz : refresh_hz, refresh_hz) == 60;
+    const bool generation_on = !dialog_visible && vulkan::frame_generation_enabled().load(std::memory_order_relaxed);
     const bool allowed = source_time != std::chrono::steady_clock::time_point{} && source_time > presenter.last_source_time;
-    if (source && generation_on && !presenter.frame_gen)
-        presenter.frame_gen = std::make_unique<MetalFrameGenerator>(impl);
-    if (source && source_settled && generation_on && allowed) {
+    if (source && source_settled && generation_on && allowed && !presentation::low_latency().load(std::memory_order_relaxed)) {
+        if (!presenter.frame_gen)
+            presenter.frame_gen = std::make_unique<MetalFrameGenerator>(impl);
         if (presenter.frame_gen->ready()) {
             presenter.last_source_time = source_time;
             slots = presenter.frame_gen->new_frame(source_time, refresh_hz, target_hz);
             between = presenter.frame_gen->record(command_buffer, source, offset_y, width, height, slots, interpolated);
         }
     } else if (presenter.frame_gen && (!generation_on || allowed)) {
-        if (!generation_enabled)
-            presenter.frame_gen->release_images();
-        else
-            presenter.frame_gen->reset();
+        presenter.frame_gen->reset();
     }
 
     // Use at most one physical refresh for pacing. Basing this delay on a stalled guest feeds the
     // renderer's own back pressure back into the next guest frame and can settle at half speed.
-    const double phase_duration = 0.92 / (target_hz == 60 ? 60 : refresh_hz);
-    bool submitted_extra = false;
+    const double minimum_duration = slots ? 0.92 / (target_hz == 60 ? 60 : refresh_hz) : 0.0;
     id<MTLTexture> previous_generated = nil;
     id<MTLTexture> previous_upscaled = nil;
     // Each picture is drawn into a screen-sized image of the presenter's own; the presentation queue
@@ -538,9 +494,9 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
         bool synthetic;
     };
     std::optional<PendingPresent> pending;
-    const auto show = [&](id<MTLTexture> texture, uint32_t part_y, uint32_t part_w, uint32_t part_h, bool generated, unsigned phase = 0) {
-        // Never delay the reserved game picture for an optional interpolation phase.
-        const auto slot = generated ? presenter.screen_slots->acquire(DISPATCH_TIME_NOW) : real_slot;
+    const auto show = [&](id<MTLTexture> texture, uint32_t part_y, uint32_t part_w, uint32_t part_h, bool generated) {
+        // An extra frame may wait briefly for room. The game already owns a reserved slot.
+        const auto slot = generated ? presenter.screen_slots->acquire(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_MSEC)) : real_slot;
         if (!slot)
             return false;
         __strong id<MTLTexture> &screen = presenter.screens[*slot];
@@ -559,10 +515,6 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
             return false;
         }
 
-        if (generated && interpolated && !presenter.frame_gen->synthesize(command_buffer, phase, slots)) {
-            presenter.screen_slots->release(*slot);
-            return false;
-        }
         id<MTLTexture> picture = texture;
         float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
         if (texture) {
@@ -570,15 +522,9 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
             u1 = static_cast<float>(part_w) / texture.width;
             v1 = static_cast<float>(part_y + part_h) / texture.height;
         }
-        // Keep MetalFX on the guest frames. On the 60 Hz path, sample synthetic
-        // midpoints directly rather than running a second full-display scaler.
-        if (texture && metalfx && !(generated && interpolated && sixty_output)) {
+        if (texture && metalfx) {
             const bool different_size = generated && (part_w != width || part_h != height);
-            // A repeated frame is the unmodified current history image. Reuse its
-            // MetalFX result for the real frame on the same ordered render queue.
-            const bool current_history = !generated && previous_generated && part_w == previous_generated.width && part_h == previous_generated.height;
-            const bool reuse = !interpolated && previous_upscaled && (texture == previous_generated || current_history);
-            id<MTLTexture> upscaled = reuse ? previous_upscaled
+            id<MTLTexture> upscaled = generated && texture == previous_generated ? previous_upscaled
                 : upscale(impl, command_buffer, texture, part_y, part_w, part_h, out_w, out_h, different_size);
             if (generated) {
                 previous_generated = texture;
@@ -620,7 +566,7 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     const auto submit = [&](id<MTLCommandBuffer> buffer) {
         [buffer commit];
         if (pending)
-            presenter.present_async(impl, buffer, pending->slot, pending->generated, pending->synthetic, (pending->generated || submitted_extra) ? phase_duration : 0.0);
+            presenter.present_async(impl, buffer, pending->slot, pending->generated, pending->synthetic, minimum_duration);
         pending.reset();
     };
 
@@ -632,13 +578,12 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
             break;
         bool shown;
         @autoreleasepool {
-            shown = show(between[i], 0, presenter.frame_gen->width(), presenter.frame_gen->height(), true, i);
+            shown = show(between[i], 0, presenter.frame_gen->width(), presenter.frame_gen->height(), true);
         }
         if (!shown)
             break;
         // Submit before the next picture so a full pool of screens can make progress
         submit(command_buffer);
-        submitted_extra = true;
         command_buffer = next;
     }
     @autoreleasepool {

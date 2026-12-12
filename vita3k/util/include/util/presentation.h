@@ -40,13 +40,6 @@ inline std::atomic<uint64_t> &slept_us() {
 
 namespace presentation {
 
-// 0 protects flat blended HUDs, 1 leaves them alone, 2 also handles
-// depth-independent blended geometry in a conventional viewport.
-inline std::atomic<unsigned> &metal_hud_mode() {
-    static std::atomic<unsigned> value{ 0 };
-    return value;
-}
-
 inline std::atomic<unsigned> &refresh_hz() {
     static std::atomic<unsigned> value{ 60 };
     return value;

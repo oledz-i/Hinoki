@@ -100,7 +100,7 @@ struct Allocation {
 // yet, a buffer of its own is made for the data.
 class TransientBuffers {
 public:
-    static constexpr uint64_t RING_SIZE = 64ull << 20;
+    static constexpr uint64_t RING_SIZE = 128ull << 20;
     static constexpr NSUInteger CHUNK_SIZE = 8u << 20;
 
     void init(id<MTLDevice> device);
@@ -120,12 +120,6 @@ private:
     // head of the last command buffer the GPU finished
     std::shared_ptr<std::atomic<uint64_t>> done = std::make_shared<std::atomic<uint64_t>>(0);
     // chunks made when the ring was full (given back with the next command buffer)
-    struct SpareChunks {
-        std::mutex mutex;
-        std::array<id<MTLBuffer>, 4> buffers{};
-        size_t count = 0;
-    };
-    std::shared_ptr<SpareChunks> spares;
     std::vector<id<MTLBuffer>> overflow;
     id<MTLBuffer> chunk = nil;
     uint64_t chunk_used = 0;
@@ -251,8 +245,6 @@ private:
     id<MTLRenderPipelineState> make_pipeline(MTLRenderPipelineDescriptor *descriptor, NSError **error);
     bool archive_initialized = false;
     fs::path msl_cache_path;
-    dispatch_queue_t cache_writer = nil;
-    dispatch_semaphore_t cache_capacity = nil;
     id<MTLFunction> retrieve_function(const SceGxmProgram &program, const Sha256Hash &hash, bool is_vertex, bool point_size,
         const shader::Hints &hints);
 
@@ -297,31 +289,25 @@ struct MetalTextureCacheImpl {
 class MetalFrameGenerator {
 public:
     explicit MetalFrameGenerator(MetalStateImpl &impl);
-    ~MetalFrameGenerator();
-    bool ready() const { return dispatch_group_wait(warmup, DISPATCH_TIME_NOW) == 0 && ok; }
+    bool ready() const { return ok; }
     // notes a new game frame; how many in-between frames fit the pace (see the Vulkan renderer)
     unsigned new_frame(std::chrono::steady_clock::time_point now, unsigned refresh_hz, unsigned target_hz);
     // Keeps the frame and makes up to three in-between frames, in showing order.
     static constexpr unsigned max_generated = 3;
     std::array<id<MTLTexture>, max_generated> record(id<MTLCommandBuffer> command_buffer, id<MTLTexture> source,
         uint32_t offset_y, uint32_t width, uint32_t height, unsigned generated_count, bool &interpolated);
-    bool synthesize(id<MTLCommandBuffer> buffer, unsigned phase, unsigned count);
-    void release_images();
     void reset();
     uint32_t width() const { return hist_w; }
     uint32_t height() const { return hist_h; }
 
 private:
     MetalStateImpl &impl;
-    dispatch_group_t warmup = dispatch_group_create();
-    void compile_kernels();
-    id<MTLComputePipelineState> midpoint = nil;
     bool ok = false;
     id<MTLComputePipelineState> prepare = nil, luma = nil, motion = nil, smooth = nil, synth = nil, diff = nil;
     id<MTLSamplerState> sampler = nil;
     std::array<id<MTLTexture>, 2> hist{}, luma1{}, luma0{};
     id<MTLTexture> field0 = nil, field1 = nil, field2 = nil;
-    id<MTLTexture> intermediate = nil;
+    std::array<id<MTLTexture>, max_generated> intermediate{};
     uint32_t hist_w = 0, hist_h = 0, l1_w = 0, l1_h = 0, l0_w = 0, l0_h = 0;
     int newest = 0;
     bool history_valid = false;
@@ -337,10 +323,7 @@ private:
     unsigned phases = 1;
     double slot_credit = 0.0;
     unsigned previous_target = 0;
-    unsigned steady_pairs = 0;
     unsigned frames_without_slots = 0;
-    unsigned allocation_backoff = 0;
-    unsigned intermediate_backoff = 0;
     bool active = false;
     int in_range_run = 0;
     int out_of_range_run = 0;
@@ -355,7 +338,6 @@ private:
 // ---------------------------------------------------------------- presentation (present.mm)
 
 struct SpatialScaler {
-    unsigned retry_after = 0;
     id<MTLFXSpatialScaler> scaler = nil;
     id<MTLTexture> scaler_input = nil;
     id<MTLTexture> scaler_output = nil;
@@ -409,12 +391,10 @@ struct Presenter {
     std::array<id<MTLTexture>, screen_count> screens{};
     std::shared_ptr<ScreenSlots> screen_slots;
     dispatch_queue_t present_queue = nil;
-    id<MTLCommandQueue> copy_queue = nil;
     void present_async(MetalStateImpl &impl, id<MTLCommandBuffer> producer, size_t slot, bool generated, bool synthetic, double after);
     void drain_presentations();
 
     std::string filter = "Bilinear";
-    unsigned boot_frames_remaining = 0;
     // Interpolated and guest images can have different source resolutions.
     std::array<SpatialScaler, 2> scalers{};
     bool metalfx_failed = false;
@@ -425,8 +405,6 @@ struct Presenter {
     std::chrono::steady_clock::time_point last_present{};
     uint32_t source_width = 0, source_height = 0;
     unsigned source_frames = 0;
-    uint32_t output_width = 0, output_height = 0;
-    unsigned output_frames = 0;
     bool drew_overlay = false;
     bool needs_redraw = true;
 

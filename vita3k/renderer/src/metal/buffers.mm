@@ -19,7 +19,6 @@
 
 #include <util/align.h>
 #include <util/log.h>
-#include <util/gpu_memory.h>
 
 #include <cstring>
 
@@ -34,8 +33,7 @@ void TransientBuffers::init(id<MTLDevice> new_device) {
         LOG_ERROR("Metal: could not allocate the draw data ring ({} MiB)", RING_SIZE >> 20);
     head = 0;
     committed = 0;
-    done = std::make_shared<std::atomic<uint64_t>>(0);
-    spares = std::make_shared<SpareChunks>();
+    done->store(0);
 }
 
 Allocation TransientBuffers::allocate(uint32_t size, uint32_t alignment) {
@@ -48,16 +46,7 @@ Allocation TransientBuffers::allocate(uint32_t size, uint32_t alignment) {
     const auto make_own = [&]() {
         uint64_t offset = align(static_cast<uint64_t>(chunk_used), static_cast<uint64_t>(alignment));
         if (!chunk || offset + size > chunk.length) {
-            chunk = nil;
-            if (size <= CHUNK_SIZE) {
-                std::lock_guard lock(spares->mutex);
-                if (spares->count) {
-                    chunk = spares->buffers[--spares->count];
-                    spares->buffers[spares->count] = nil;
-                }
-            }
-            if (!chunk)
-                chunk = [device newBufferWithLength:std::max<NSUInteger>(CHUNK_SIZE, size) options:shared_options];
+            chunk = [device newBufferWithLength:std::max<NSUInteger>(CHUNK_SIZE, size) options:shared_options];
             if (!chunk) {
                 LOG_ERROR("Metal: could not allocate {} bytes for draw data", size);
                 return;
@@ -112,8 +101,6 @@ void TransientBuffers::attach(id<MTLCommandBuffer> command_buffer) {
     committed = head;
     const uint64_t position = head;
     auto finished = done;
-    // Only a command buffer which spilled or saw pressure needs the pool.
-    auto pool = (!overflow.empty() || gpu_memory::low_headroom().load(std::memory_order_relaxed)) ? spares : nullptr;
     __block std::vector<id<MTLBuffer>> own = std::move(overflow);
     overflow.clear();
     // the chunk belongs to this command buffer now
@@ -123,26 +110,11 @@ void TransientBuffers::attach(id<MTLCommandBuffer> command_buffer) {
         uint64_t previous = finished->load(std::memory_order_relaxed);
         while (previous < position && !finished->compare_exchange_weak(previous, position, std::memory_order_release))
             ;
-        if (pool) {
-            std::lock_guard lock(pool->mutex);
-            if (gpu_memory::low_headroom().load(std::memory_order_relaxed)) {
-                pool->buffers = {};
-                pool->count = 0;
-            } else {
-                for (id<MTLBuffer> buffer : own) {
-                    if (pool->count == pool->buffers.size())
-                        break;
-                    if (buffer.length == CHUNK_SIZE)
-                        pool->buffers[pool->count++] = buffer;
-                }
-            }
-        }
         own.clear();
     }];
 }
 
 void TransientBuffers::cleanup() {
-    spares.reset();
     ring = nil;
     chunk = nil;
     chunk_used = 0;

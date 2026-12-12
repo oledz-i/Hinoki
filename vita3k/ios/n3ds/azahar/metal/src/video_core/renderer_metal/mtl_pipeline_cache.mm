@@ -7,8 +7,6 @@
 #include <array>
 #include <cmath>
 #include <chrono>
-#include <condition_variable>
-#include <mutex>
 #include <cstddef>
 #include <cstring>
 #include <thread>
@@ -144,16 +142,6 @@ struct PipelineCache::Pipeline {
     std::once_flag once;
     id<MTLRenderPipelineState> state = nil;
     std::atomic<bool> done{};
-    std::mutex completion_mutex;
-    std::condition_variable completion;
-
-    void Complete() {
-        {
-            std::lock_guard lock{completion_mutex};
-            done.store(true, std::memory_order_release);
-        }
-        completion.notify_all();
-    }
 };
 
 PipelineCache::PipelineCache(const Instance& instance_, MTLVertexDescriptor* vertex_descriptor_)
@@ -605,7 +593,7 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline) {
             CompileShader(*pipeline.fragment);
         }
         if (pipeline.vertex->failed || (pipeline.fragment && pipeline.fragment->failed)) {
-            pipeline.Complete();
+            pipeline.done.store(true, std::memory_order_release);
             return;
         }
 
@@ -690,7 +678,7 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline) {
             }
             pipeline.state = state;
         }
-        pipeline.Complete();
+        pipeline.done.store(true, std::memory_order_release);
     });
 }
 
@@ -733,11 +721,9 @@ id<MTLRenderPipelineState> PipelineCache::GetPipeline(const PipelineKey& key,
         if (allowed > 0) {
             const auto start = std::chrono::steady_clock::now();
             const auto deadline = start + std::chrono::microseconds(allowed);
-            {
-                std::unique_lock lock{entry->completion_mutex};
-                entry->completion.wait_until(lock, deadline, [&] {
-                    return entry->done.load(std::memory_order_acquire);
-                });
+            while (!entry->done.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::microseconds(40));
             }
             frame_wait_us += static_cast<u32>(
                 std::chrono::duration_cast<std::chrono::microseconds>(

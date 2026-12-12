@@ -452,19 +452,26 @@ void set_current_config(EmuEnvState &emuenv, const std::string &app_path) {
             cc.resolution_multiplier = 2.0f;
         }
     }
-    if (const char *recovery = std::getenv("HINOKI_RECOVERY"); recovery && !app_path.empty() && app_path == recovery) {
+#endif
+    set_backend_renderer(emuenv, emuenv.cfg.current_config.backend_renderer);
+#if defined(VITA3K_PLATFORM_IOS)
+    const bool gravity_rush = app_path == "PCSA00011" || app_path == "PCSF00024";
+    const bool madden = app_path == "PCSE00084";
+    if (gravity_rush || madden) {
+        // These games read back rendered surfaces. Native Metal does not
+        // implement the mapped-memory surface sync path they depend on.
+        emuenv.backend_renderer = renderer::Backend::Vulkan;
         auto &cc = emuenv.cfg.current_config;
         cc.resolution_multiplier = 1.0f;
         cc.screen_filter = "Bilinear";
         cc.widescreen_hack = false;
         cc.stretch_the_display_area = false;
-        cc.shader_cache = false;
-        cc.disable_surface_sync = false;
         cc.fps_hack = false;
-        LOG_INFO("{}: recovery launch with native resolution and disk shader cache bypassed", app_path);
+        cc.disable_surface_sync = false;
+        cc.memory_mapping = madden ? "page-table" : "double-buffer";
+        LOG_INFO("{}: using the Vulkan compatibility profile (1x, surface sync, {} mapping)", app_path, cc.memory_mapping);
     }
 #endif
-    set_backend_renderer(emuenv, emuenv.cfg.current_config.backend_renderer);
     emuenv.audio.set_global_volume(emuenv.cfg.current_config.audio_volume / 100.f);
     lang::set_locale(emuenv.cfg.current_config.sys_lang);
 }
