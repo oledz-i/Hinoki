@@ -20,6 +20,7 @@
 #include "../state.h"
 #include <SDL3/SDL_audio.h>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 
@@ -56,6 +57,15 @@ using AudioStreamPtr = std::shared_ptr<SDL_AudioStream>;
 struct SDLAudioOutPort : public AudioOutPort {
     int channels = 2;
     int speed_percent = 100; // the game speed the stream plays at
+    // How much stays queued (see audio_output): starts at 48 ms and grows by itself when the queue ran
+    // dry while the game was feeding it (an audible crackle), up to 128 ms
+    int cushion_us = 48'000;
+    int underruns_seen = 0;
+    std::chrono::steady_clock::time_point last_raise{};
+    std::atomic<int> underruns{ 0 };
+    // when the game last put audio (steady clock, ns): a queue that runs dry while the game is
+    // silent on purpose (paused, between tracks) is not an underrun
+    std::atomic<int64_t> last_put_ns{ 0 };
     AudioStreamPtr stream;
     SDLAudioAdapter &adapter;
     std::mutex mutex;

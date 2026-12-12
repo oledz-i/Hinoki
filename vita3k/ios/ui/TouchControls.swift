@@ -565,6 +565,18 @@ final class ControlsOverlayView: UIView {
     private let hud = PerformanceHUDView(frame: .zero)
     private let inputHUD = GameInputHUD(frame: .zero)
     private var inputTimer: Timer?
+    // Controller touch cursor (R3): see updateTouchCursor
+    private let touchCursor = TouchCursorView(frame: CGRect(x: 0, y: 0, width: 26, height: 26))
+    private var cursorLink: CADisplayLink?
+    private var cursorPoint: CGPoint?
+    private var cursorTouching = false
+    private var cursorR3Was = false
+    private var cursorR2Was = false
+    private var cursorLastActive = 0.0
+    private var cursorLastTick = 0.0
+    // the press that brought the cursor up doesn't touch: R3 touches again once let go
+    private var cursorArmed = false
+    private var cursorLastPoint: CGPoint?
 
     override init(frame: CGRect) {
         macroButtons = TouchMacro.load(for: VitaSession.titleId).map { MacroButtonView(macro: $0, tint: ControllerTheme.current.tint) }
@@ -609,6 +621,9 @@ final class ControlsOverlayView: UIView {
         addSubview(toastLabel)
         addSubview(hud)
         addSubview(inputHUD)
+        touchCursor.alpha = 0
+        touchCursor.isUserInteractionEnabled = false
+        addSubview(touchCursor)
         setInputHUD(UserDefaults.standard.bool(forKey: "v3k.showInputs"))
         hud.setActive(HUDSettings.enabled)
 
@@ -631,11 +646,13 @@ final class ControlsOverlayView: UIView {
         let center = NotificationCenter.default
         center.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] _ in
             self?.controllerConnected = !GCController.controllers().isEmpty
+            self?.updateCursorLink()
         }
         center.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             let had = self.controllerConnected
             self.controllerConnected = !GCController.controllers().isEmpty
+            self.updateCursorLink()
             // The last controller went away (battery, out of range): the game waits in its menu
             if had && !self.controllerConnected && self.quickMenu == nil {
                 self.showMenu(fromController: false)
@@ -649,6 +666,129 @@ final class ControlsOverlayView: UIView {
             self?.checkPSTVMode()
             self?.checkFrameGenerationHint()
         }
+        updateCursorLink()
+    }
+
+    // MARK: Controller touch cursor
+
+    /// With a game controller in hand, R3 (when it does nothing else: no PS TV mode, not remapped) is
+    /// the touchscreen: a press shows a small cursor, the right stick moves it, and R3 or R2 touches
+    /// where it is (held: a drag). It fades after a few seconds without use. Never shown without a
+    /// controller, nor with the game on a TV
+    private func updateCursorLink() {
+        let wanted = controllerConnected
+        if wanted && cursorLink == nil {
+            let link = CADisplayLink(target: CursorLinkTarget(owner: self), selector: #selector(CursorLinkTarget.tick))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            link.add(to: .main, forMode: .common)
+            cursorLink = link
+        } else if !wanted, let link = cursorLink {
+            link.invalidate()
+            cursorLink = nil
+            hideTouchCursor()
+        }
+    }
+
+    /// Whether R3 is free: the game isn't in PS TV mode (R3 is a button there) and no Vita button was
+    /// moved onto it
+    private var r3IsFree: Bool {
+        guard !pstvActive else { return false }
+        guard let json = takeString(v3k_controller_binds_json()), let data = json.data(using: .utf8),
+              let binds = try? JSONDecoder().decode([Int].self, from: data) else { return true }
+        return !binds.enumerated().contains { $0.offset != 8 && $0.element == 8 }
+    }
+
+    private var r3FreeCache: (free: Bool, at: Double) = (true, 0)
+
+    fileprivate func updateTouchCursor() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = cursorLastTick == 0 ? 1.0 / 60 : min(now - cursorLastTick, 0.05)
+        cursorLastTick = now
+        guard !forwardsTouches, editor == nil, quickMenu == nil, window?.rootViewController?.presentedViewController == nil,
+              let pad = GCController.controllers().lazy.compactMap({ $0.extendedGamepad }).first else {
+            cursorR3Was = false
+            cursorR2Was = false
+            hideTouchCursor()
+            return
+        }
+        if now - r3FreeCache.at > 2 { r3FreeCache = (r3IsFree, now) }
+        guard r3FreeCache.free else {
+            hideTouchCursor()
+            return
+        }
+        let r3 = pad.rightThumbstickButton?.isPressed == true
+        let r2 = pad.rightTrigger.value > 0.5
+        let stick = CGPoint(x: CGFloat(pad.rightThumbstick.xAxis.value), y: CGFloat(-pad.rightThumbstick.yAxis.value))
+        let moving = hypot(stick.x, stick.y) > 0.15
+        defer {
+            cursorR3Was = r3
+            cursorR2Was = r2
+        }
+
+        if cursorPoint == nil {
+            // first R3 press: the cursor appears in the middle (the press itself doesn't touch)
+            guard r3 && !cursorR3Was else { return }
+            let last = cursorLastPoint.map { bounds.contains($0) ? $0 : nil } ?? nil
+            cursorPoint = last ?? CGPoint(x: bounds.midX, y: bounds.midY)
+            cursorArmed = false
+            cursorLastActive = now
+            touchCursor.center = cursorPoint!
+            UIView.animate(withDuration: 0.15) { self.touchCursor.alpha = 0.9 }
+            bringSubviewToFront(touchCursor)
+            if !UserDefaults.standard.bool(forKey: "v3k.touchCursorHint") {
+                UserDefaults.standard.set(true, forKey: "v3k.touchCursorHint")
+                showToast(L("Touch cursor: move it with the right stick, press R3 or R2 to touch"), duration: 4)
+            }
+            return
+        }
+
+        guard var point = cursorPoint else { return }
+        if moving {
+            // speed grows with the push: precise near the centre, across the screen in about a second
+            let magnitude = min(hypot(stick.x, stick.y), 1)
+            let speed = bounds.width * (0.15 + 0.85 * magnitude * magnitude) * CGFloat(dt)
+            point.x = min(max(point.x + stick.x / max(magnitude, 0.001) * magnitude * speed, 0), bounds.width)
+            point.y = min(max(point.y + stick.y / max(magnitude, 0.001) * magnitude * speed, 0), bounds.height)
+            cursorPoint = point
+            touchCursor.center = point
+            cursorLastActive = now
+            if touchCursor.alpha < 0.9 { touchCursor.alpha = 0.9 }
+        }
+        if !r3 { cursorArmed = true }
+        let wantsTouch = (r3 && cursorArmed) || r2
+        if wantsTouch {
+            cursorLastActive = now
+            if touchCursor.alpha < 0.9 { touchCursor.alpha = 0.9 }
+        }
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let x = Float(point.x / bounds.width), y = Float(point.y / bounds.height)
+        if wantsTouch && !cursorTouching {
+            cursorTouching = true
+            touchCursor.setPressed(true)
+            v3k_touch_inject(0, TouchCursorView.finger, x, y)
+        } else if wantsTouch && moving {
+            v3k_touch_inject(1, TouchCursorView.finger, x, y)
+        } else if !wantsTouch && cursorTouching {
+            cursorTouching = false
+            touchCursor.setPressed(false)
+            v3k_touch_inject(2, TouchCursorView.finger, x, y)
+        }
+        // unused for a while: it fades away (R3 brings it back where it was)
+        if !cursorTouching && now - cursorLastActive > 3.5 {
+            hideTouchCursor()
+        }
+    }
+
+    private func hideTouchCursor() {
+        if cursorTouching, let point = cursorPoint, bounds.width > 0, bounds.height > 0 {
+            v3k_touch_inject(3, TouchCursorView.finger, Float(point.x / bounds.width), Float(point.y / bounds.height))
+        }
+        cursorTouching = false
+        touchCursor.setPressed(false)
+        guard cursorPoint != nil else { return }
+        cursorLastPoint = cursorPoint
+        cursorPoint = nil
+        UIView.animate(withDuration: 0.3) { self.touchCursor.alpha = 0 }
     }
 
     /// Once per game: when it settles at 30 FPS (after the first minute, for half a minute) and frame
@@ -676,6 +816,7 @@ final class ControlsOverlayView: UIView {
     deinit {
         inputTimer?.invalidate()
         shortcutTimer?.invalidate()
+        cursorLink?.invalidate()
     }
 
     /// Before new controls take this one's place: nothing stays pressed, the timer stops
@@ -685,6 +826,9 @@ final class ControlsOverlayView: UIView {
         shortcutTimer = nil
         inputTimer?.invalidate()
         inputTimer = nil
+        hideTouchCursor()
+        cursorLink?.invalidate()
+        cursorLink = nil
     }
 
     /// The running game's PS TV mode (known once it has started): L2, R2, L3 and R3 appear with it
@@ -1963,5 +2107,45 @@ public func v3kPipelineWarmupStarted(_ count: UInt32) {
             let text = String(format: L("Getting %lld effects ready from your last sessions"), Int64(count))
             (ControlsHost.window?.rootViewController?.view as? ControlsOverlayView)?.showToast(text)
         }
+    }
+}
+
+/// CADisplayLink keeps its target: this holds the controls view weakly so the view can go
+private final class CursorLinkTarget: NSObject {
+    weak var owner: ControlsOverlayView?
+    init(owner: ControlsOverlayView) { self.owner = owner }
+    @objc func tick() {
+        MainActor.assumeIsolated { owner?.updateTouchCursor() }
+    }
+}
+
+/// The controller touch cursor: a small ring with a soft shadow; filled while touching
+final class TouchCursorView: UIView {
+    static let finger: UInt64 = 0x48_49_4E_4F_4B_49_52_33 // one finger of its own
+    private let ring = CAShapeLayer()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        ring.frame = bounds
+        ring.path = UIBezierPath(ovalIn: bounds.insetBy(dx: 3, dy: 3)).cgPath
+        ring.lineWidth = 2
+        ring.strokeColor = UIColor.white.cgColor
+        ring.fillColor = UIColor.white.withAlphaComponent(0.12).cgColor
+        ring.shadowColor = UIColor.black.cgColor
+        ring.shadowOpacity = 0.45
+        ring.shadowRadius = 3
+        ring.shadowOffset = .zero
+        layer.addSublayer(ring)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func setPressed(_ pressed: Bool) {
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.08)
+        ring.fillColor = UIColor.white.withAlphaComponent(pressed ? 0.55 : 0.12).cgColor
+        ring.transform = pressed ? CATransform3DMakeScale(0.85, 0.85, 1) : CATransform3DIdentity
+        CATransaction.commit()
     }
 }

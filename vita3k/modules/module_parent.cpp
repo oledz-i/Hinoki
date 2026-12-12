@@ -266,7 +266,9 @@ void call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID thread
     // Heat: every 256 system calls, a game thread checks whether it should step down (util/thermal.h)
     // Threads that feed audio (output, decoding, NGS mixing) are never stepped down: games often run
     // them at a low priority, and on the efficiency cores they fell behind the audio output, which
-    // played gaps (crackle in Danganronpa 2's videos, whose player decodes and outputs at low priority)
+    // played gaps (crackle in Danganronpa 2's videos, whose player decodes and outputs at low priority).
+    // They run at the top class whatever the heat: one late buffer is an audible crackle (Gravity Rush,
+    // its mixer thread competing with two physics threads), and these threads are light
     {
         static thread_local uint32_t calls = 0;
         static thread_local int thermal_qos = 0;
@@ -275,15 +277,16 @@ void call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID thread
                 || nid == 0x8018AA9B /* sceAudiodecDecodeNFrames */ || nid == 0x29C74EE3 /* sceAtracDecode */
                 || nid == 0x684F080C /* sceNgsSystemUpdate */)) {
             feeds_audio = true;
-            thermal::follow_game_qos(thermal_qos, false);
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+            thermal::precise_timers_self();
         }
-        if ((++calls & 255) == 0) {
+        if (!feeds_audio && (++calls & 255) == 0) {
             const ThreadStatePtr self = emuenv.kernel.get_thread(thread_id);
             if (self)
                 // Background: clearly below the default priority (streaming, logging, loaders). Threads just
                 // below it do real game work: Minecraft's Server and Chunk update threads run at 161
                 // (default 160) and were stepped down to the efficiency cores with the helpers
-                thermal::follow_game_qos(thermal_qos, !feeds_audio && self->get_priority() >= SCE_KERNEL_GAME_DEFAULT_PRIORITY_ACTUAL + 16);
+                thermal::follow_game_qos(thermal_qos, self->get_priority() >= SCE_KERNEL_GAME_DEFAULT_PRIORITY_ACTUAL + 16);
         }
     }
 #endif

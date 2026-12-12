@@ -44,6 +44,14 @@ void SDLCALL SDLAudioAdapter::thread_wakeup_callback(void *userdata, SDL_AudioSt
     assert(userdata != nullptr);
     assert(stream != nullptr);
     SDLAudioOutPort *port = static_cast<SDLAudioOutPort *>(userdata);
+    // The device wanted more than was queued (additional_amount is the shortfall): if the game was
+    // feeding the stream moments ago, that was a gap in the sound
+    if (additional_amount > 0 && !port->stopping) {
+        const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const int64_t last = port->last_put_ns.load(std::memory_order_relaxed);
+        if (last != 0 && now - last < 100'000'000)
+            port->underruns.fetch_add(1, std::memory_order_relaxed);
+    }
     const int samples_available = port->adapter.get_rest_sample(*port);
     if (samples_available < get_threshold_samples(port->adapter.device_buffer_samples) || additional_amount > 0) {
         port->cond_var.notify_one();
@@ -192,7 +200,20 @@ void SDLAudioAdapter::audio_output(AudioOutPort &out_port, const void *buffer) {
     // At least 48 ms stays queued: with only four of the phone's small device buffers (~20-40 ms), a
     // game audio thread held up briefly by a busy CPU let the queue run dry, and the sound crackled
     // (Minecraft with every core busy). The pacing is the same, the cushion is bigger
-    const int cushion = static_cast<int>(48'000ULL * std::max(dst_spec.freq, 1) / 1'000'000ULL);
+    // The cushion grows when the queue ran dry while the game fed it (16 ms a step, at most every
+    // half second, up to 128 ms): a game whose audio thread is held up longer than the cushion by a
+    // busy CPU crackled at every hold-up (Gravity Rush on Metal: its mixer thread at ~45% next to two
+    // physics threads at ~55%). A little more latency, no gaps
+    const auto now = std::chrono::steady_clock::now();
+    if (const int underruns = port.underruns.load(std::memory_order_relaxed); underruns != port.underruns_seen) {
+        port.underruns_seen = underruns;
+        if (port.cushion_us < 128'000 && now - port.last_raise > std::chrono::milliseconds(500)) {
+            port.cushion_us += 16'000;
+            port.last_raise = now;
+            LOG_INFO("Audio: the sound had a gap (the game's audio came late), keeping {} ms queued from now on", port.cushion_us / 1000);
+        }
+    }
+    const int cushion = static_cast<int>(static_cast<uint64_t>(port.cushion_us) * std::max(dst_spec.freq, 1) / 1'000'000ULL);
     const int threshold = std::max({ get_threshold_samples(device_buffer_samples), cushion,
         static_cast<int>(static_cast<uint64_t>(out_port.len_microseconds) * std::max(dst_spec.freq, 1) / 1'000'000ULL) });
     // never longer than a few buffers in all: a device that stopped consuming (closed off screen, iOS
@@ -205,6 +226,7 @@ void SDLAudioAdapter::audio_output(AudioOutPort &out_port, const void *buffer) {
             return;
     }
     SDL_CHECK_VOID(SDL_PutAudioStreamData(port.stream.get(), buffer, out_port.len_bytes));
+    port.last_put_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
 }
 
 void SDLAudioAdapter::set_volume(AudioOutPort &out_port, float volume) {
