@@ -21,6 +21,10 @@
 #include <audio/state.h>
 #include <util/tracy.h>
 
+#include <chrono>
+#include <cstring>
+#include <thread>
+
 #define PORT_ID 0
 
 TRACY_MODULE_NAME(SceAudioIn);
@@ -115,16 +119,34 @@ EXPORT(int, sceAudioInInput, int port, void *destPtr) {
         return RET_ERROR(SCE_AUDIO_IN_ERROR_INVALID_PORT_PARAM);
     }
 
-    auto to_read = emuenv.audio.in_port.len_bytes;
-    do {
-        auto readed = SDL_GetAudioStreamData(static_cast<SDL_AudioStream *>(emuenv.audio.in_port.id), destPtr, to_read);
+    // A PS Vita returns one grain every grain's time (16 ms at 256 samples, 16 kHz). This used to
+    // loop until the microphone had delivered a whole grain: with no sound coming in (no microphone
+    // permission, the audio session not recording) it spun forever, a whole core gone (LittleBigPlanet's
+    // "Mic Thread" at 99-109%: 1-17 FPS and a hot phone). Now it waits up to the grain's time for the
+    // microphone, fills what didn't come with silence, and keeps the pace of the real thing
+    auto &in = emuenv.audio.in_port;
+    const auto now = std::chrono::steady_clock::now();
+    if (in.next_due + in.grain_time < now)
+        in.next_due = now; // (fell behind: start over from now)
+    in.next_due += in.grain_time;
+    auto to_read = in.len_bytes;
+    while (to_read > 0) {
+        const auto readed = SDL_GetAudioStreamData(static_cast<SDL_AudioStream *>(in.id), destPtr, to_read);
         if (readed < 0) {
             LOG_ERROR("AudioIn: Error while reading audio stream: {}", SDL_GetError());
             return RET_ERROR(SCE_AUDIO_IN_ERROR_FATAL);
         }
         to_read -= readed;
         destPtr = reinterpret_cast<char *>(destPtr) + readed;
-    } while (to_read > 0);
+        if (to_read == 0)
+            break;
+        if (std::chrono::steady_clock::now() >= in.next_due) {
+            memset(destPtr, 0, to_read);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_until(in.next_due);
     return 0;
 }
 
@@ -174,6 +196,8 @@ EXPORT(int, sceAudioInOpenPort, SceAudioInPortType portType, int grain, int freq
     SDL_ResumeAudioStreamDevice(static_cast<SDL_AudioStream *>(emuenv.audio.in_port.id));
 
     emuenv.audio.in_port.len_bytes = grain * 2;
+    emuenv.audio.in_port.grain_time = std::chrono::microseconds(grain * 1'000'000LL / freq);
+    emuenv.audio.in_port.next_due = std::chrono::steady_clock::now();
     emuenv.audio.in_port.running = true;
     return PORT_ID;
 }

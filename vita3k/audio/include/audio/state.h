@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <util/types.h>
 
 #include <atomic>
@@ -60,6 +61,9 @@ struct AudioInPort {
     void *id = nullptr;
     bool running = false;
     int len_bytes = 0;
+    // one grain's time (sceAudioInInput takes that long, as on a PS Vita) and when the next is due
+    std::chrono::microseconds grain_time{ 0 };
+    std::chrono::steady_clock::time_point next_due{};
 };
 
 struct ThreadState;
