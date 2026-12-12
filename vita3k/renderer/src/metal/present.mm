@@ -350,9 +350,11 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     }
     state.update_overlays();
     bool has_overlays = false;
+    bool dialog_visible = false;
     if (state.overlay_manager) {
         const std::shared_lock lock(*state.overlay_manager);
         has_overlays = state.overlay_manager->has_visible();
+        dialog_visible = has_overlays && state.overlay_manager->get<overlay::common_dialog_overlay>() != nullptr;
     }
     if (!frame.base && !has_overlays && !presenter.drew_overlay)
         return;
@@ -488,7 +490,10 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     }
     if (presenter.output_frames < 3)
         ++presenter.output_frames;
-    const bool metalfx = source_settled && presenter.output_frames >= 3 && presenter.filter == "MetalFX";
+    const bool booting = presenter.boot_frames_remaining != 0;
+    if (booting && source && new_source)
+        --presenter.boot_frames_remaining;
+    const bool metalfx = !booting && source_settled && presenter.output_frames >= 3 && presenter.filter == "MetalFX";
     if (presenter.output_frames == 3 && (out_w <= width || out_h <= height) && source_settled && source && presenter.scalers[0].scaler)
         presenter.scalers = {};
 
@@ -499,10 +504,10 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     const unsigned refresh_hz = std::clamp(presentation::refresh_hz().load(std::memory_order_relaxed), 60u, 120u);
     const unsigned target_hz = presentation::metal_target_hz().load(std::memory_order_relaxed);
     // Keep interactive dialog redraws independent from the game's motion history.
-    const bool dialog_visible = has_overlays && state.overlay_manager->get<overlay::common_dialog_overlay>() != nullptr;
     const bool generation_enabled = vulkan::frame_generation_enabled().load(std::memory_order_relaxed)
         && !presentation::low_latency().load(std::memory_order_relaxed);
-    const bool generation_on = !dialog_visible && generation_enabled;
+    const bool generation_on = !booting && !dialog_visible && generation_enabled;
+    const bool sixty_output = std::min(target_hz ? target_hz : refresh_hz, refresh_hz) == 60;
     const bool allowed = source_time != std::chrono::steady_clock::time_point{} && source_time > presenter.last_source_time;
     if (source && generation_on && !presenter.frame_gen)
         presenter.frame_gen = std::make_unique<MetalFrameGenerator>(impl);
@@ -521,7 +526,8 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
 
     // Use at most one physical refresh for pacing. Basing this delay on a stalled guest feeds the
     // renderer's own back pressure back into the next guest frame and can settle at half speed.
-    const double minimum_duration = slots && between[0] ? 0.92 / (target_hz == 60 ? 60 : refresh_hz) : 0.0;
+    const double phase_duration = 0.92 / (target_hz == 60 ? 60 : refresh_hz);
+    bool submitted_extra = false;
     id<MTLTexture> previous_generated = nil;
     id<MTLTexture> previous_upscaled = nil;
     // Each picture is drawn into a screen-sized image of the presenter's own; the presentation queue
@@ -565,7 +571,9 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
             u1 = static_cast<float>(part_w) / texture.width;
             v1 = static_cast<float>(part_y + part_h) / texture.height;
         }
-        if (texture && metalfx) {
+        // Keep MetalFX on the guest frames. On the 60 Hz path, sample synthetic
+        // midpoints directly rather than running a second full-display scaler.
+        if (texture && metalfx && !(generated && interpolated && sixty_output)) {
             const bool different_size = generated && (part_w != width || part_h != height);
             // A repeated frame is the unmodified current history image. Reuse its
             // MetalFX result for the real frame on the same ordered render queue.
@@ -613,7 +621,7 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
     const auto submit = [&](id<MTLCommandBuffer> buffer) {
         [buffer commit];
         if (pending)
-            presenter.present_async(impl, buffer, pending->slot, pending->generated, pending->synthetic, minimum_duration);
+            presenter.present_async(impl, buffer, pending->slot, pending->generated, pending->synthetic, (pending->generated || submitted_extra) ? phase_duration : 0.0);
         pending.reset();
     };
 
@@ -631,6 +639,7 @@ static void present_frame_impl(MetalState &state, DisplayState &display, MemStat
             break;
         // Submit before the next picture so a full pool of screens can make progress
         submit(command_buffer);
+        submitted_extra = true;
         command_buffer = next;
     }
     @autoreleasepool {

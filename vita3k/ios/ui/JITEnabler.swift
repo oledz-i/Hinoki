@@ -114,16 +114,19 @@ enum JITEnabler {
     }
 
     private static var attachTask = UIBackgroundTaskIdentifier.invalid
-    private static var requestedAt = Date()
+    private static var attachGeneration = 0
 
     /// StikDebug has to be in front to attach, which would put Vita3K to sleep before the debugger arrives.
     /// A short background task keeps Vita3K running, so it notices the debugger and prepares JIT even if
     /// you are slow to come back (or never do).
     private static func keepRunningWhileAttaching() {
         endAttachTask()
-        requestedAt = Date()
+        attachGeneration += 1
+        let generation = attachGeneration
+        let started = ProcessInfo.processInfo.systemUptime
         attachTask = UIApplication.shared.beginBackgroundTask(withName: "Vita3K JIT attach") {
             MainActor.assumeIsolated {
+                guard generation == attachGeneration else { return }
                 v3k_log_ui("JIT: iOS ended the background time before JIT was ready")
                 endAttachTask()
             }
@@ -131,8 +134,8 @@ enum JITEnabler {
         v3k_log_jit_state("Enable JIT tapped")
         var loggedDebugger = false
         func poll() {
-            guard attachTask != .invalid else { return }
-            let elapsed = Date().timeIntervalSince(requestedAt)
+            guard generation == attachGeneration, attachTask != .invalid else { return }
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
             let ms = Int(elapsed * 1000)
             if v3k_is_jit_enabled() {
                 v3k_log_ui("JIT: ready \(ms) ms after Enable JIT")

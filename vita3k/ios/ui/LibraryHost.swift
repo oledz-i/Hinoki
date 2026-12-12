@@ -85,8 +85,7 @@ enum LibraryHost {
             // Prepare JIT right away (StikDebug briefly pauses the app while it works), and start the
             // menu music only once that's done, so the music doesn't stutter as it begins
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                requestJIT()
-                // and keep at it if that setup doesn't finish the job
+                // Use the same request and retry path whether the debugger is already attached or arrives later.
                 watchForJITScript(until: .distantFuture)
             }
         } else {
@@ -136,7 +135,7 @@ enum LibraryHost {
                 watchingForJIT = false
                 return
             }
-            let interval = 0.2
+            let interval = UIApplication.shared.applicationState == .active ? 0.2 : 0.4
             if v3k_jit_preparing() {
                 // a setup is running: look again after it (it may fail and need another)
                 DispatchQueue.main.asyncAfter(deadline: .now() + interval) { check() }

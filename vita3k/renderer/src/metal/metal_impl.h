@@ -414,6 +414,7 @@ struct Presenter {
     void drain_presentations();
 
     std::string filter = "Bilinear";
+    unsigned boot_frames_remaining = 0;
     // Interpolated and guest images can have different source resolutions.
     std::array<SpatialScaler, 2> scalers{};
     bool metalfx_failed = false;
