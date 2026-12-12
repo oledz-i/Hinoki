@@ -209,6 +209,35 @@ else
     ipa_name="Hinoki-${version}-${commit}.ipa"
 fi
 (cd "$staging" && zip -qry "$ipa_name" Payload)
+# Check the finished archive against Hinoki #514 without modifying it.
+python3 - "$staging/$ipa_name" <<'PY'
+import plistlib
+import sys
+import zipfile
+
+app = "Payload/Vita3K.app/"
+identities = {
+    app: ("org.vita3k.ios", "Hinoki", "Hinoki", "Vita3K"),
+    app + "PlugIns/V3KRamHelper.appex/": (
+        "org.vita3k.ios.RamHelper", "V3KRamHelper", "Vita3K RAM Helper", "V3KRamHelper"
+    ),
+}
+keys = ("CFBundleIdentifier", "CFBundleName", "CFBundleDisplayName", "CFBundleExecutable")
+with zipfile.ZipFile(sys.argv[1]) as ipa:
+    for folder, values in identities.items():
+        path = folder + "Info.plist"
+        if ipa.namelist().count(path) != 1:
+            sys.exit(f"Missing or duplicate identity file: {path}")
+        info = plistlib.loads(ipa.read(path))
+        for key, expected in zip(keys, values):
+            if info.get(key) != expected:
+                sys.exit(f"{path} {key} must remain {expected!r}, found {info.get(key)!r}")
+        if folder + values[-1] not in ipa.namelist():
+            sys.exit(f"Missing executable in {folder}")
+        if {"LCDataUUID", "LCContainers"} & info.keys() or folder + "LCAppInfo.plist" in ipa.namelist():
+            sys.exit(f"Container assignments must stay outside the IPA: {folder}")
+print("Verified Hinoki and RAM helper identities against build 514")
+PY
 mv "$staging/$ipa_name" "$output_dir/"
 rm -rf "$staging"
 
