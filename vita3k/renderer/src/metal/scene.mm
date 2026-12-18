@@ -33,6 +33,8 @@ namespace renderer::metal {
 // ---------------------------------------------------------------- scene
 
 static id<MTLTexture> make_target_texture(id<MTLDevice> device, MTLPixelFormat format, uint32_t width, uint32_t height, const char *label) {
+    if (width > 16384 || height > 16384)
+        return nil;
     MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:std::max(1u, width) height:std::max(1u, height) mipmapped:NO];
     descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     descriptor.storageMode = MTLStorageModePrivate;
@@ -422,11 +424,16 @@ static bool encode_surface_readback(MetalContextImpl &ctx, MetalStateImpl &impl,
         std::max(1u, static_cast<uint32_t>(std::lround(surface.original_height * impl.state.res_multiplier))));
     readback.source_row_bytes = align(readback.source_width * texel_bytes, 16u);
 
-    staging = impl.transient.allocate(readback.source_row_bytes * readback.source_height, 16);
+    const uint64_t staging_bytes = static_cast<uint64_t>(readback.source_row_bytes) * readback.source_height;
+    if (staging_bytes > UINT32_MAX || staging_bytes > impl.device.maxBufferLength)
+        return false;
+    staging = impl.transient.allocate(static_cast<uint32_t>(staging_bytes), 16);
     if (!staging.buffer)
         return false;
 
     id<MTLBlitCommandEncoder> blit = [ctx.command_buffer blitCommandEncoder];
+    if (!blit)
+        return false;
     [blit copyFromTexture:surface.texture
                      sourceSlice:0
                      sourceLevel:0
@@ -445,6 +452,23 @@ static void write_surface_back(const SurfaceReadback &readback, const uint8_t *s
     uint8_t *const target = Ptr<uint8_t>(readback.address).get(mem);
     if (!target || !source)
         return;
+    // The common integer-scale RGBA path needs no per-pixel division,
+    // channel conversion or dynamic-length copies.
+    if (!readback.reorder && readback.texel_bytes == 4 && readback.width && readback.height
+        && readback.source_width % readback.width == 0 && readback.source_height % readback.height == 0) {
+        const size_t step = 4 * (readback.source_width / readback.width);
+        const size_t pitch = static_cast<size_t>(readback.source_row_bytes) * (readback.source_height / readback.height);
+        for (uint32_t y = 0; y < readback.height; ++y) {
+            const uint8_t *row = source + y * pitch;
+            uint8_t *out = target + static_cast<size_t>(y) * readback.stride_bytes;
+            if (step == 4)
+                std::memcpy(out, row, readback.width * 4);
+            else
+                for (uint32_t x = 0; x < readback.width; ++x)
+                    std::memcpy(out + x * 4, row + x * step, 4);
+        }
+        return;
+    }
     const bool scaled = readback.source_width != readback.width || readback.source_height != readback.height;
     for (uint32_t y = 0; y < readback.height; y++) {
         const uint32_t sy = scaled ? std::min(readback.source_height - 1, y * readback.source_height / readback.height) : y;
@@ -667,11 +691,20 @@ void set_uniform_buffer(MetalContext &context, MemState &mem, const ShaderProgra
     const uint32_t bytes = std::min<uint32_t>(size, program->uniform_buffer_sizes.at(block_num) * 4);
     std::vector<uint8_t> &storage = vertex_shader ? context.impl->vertex_uniforms : context.impl->fragment_uniforms;
     const size_t needed = std::max<size_t>(program->max_total_uniform_buffer_storage * 4, offset * 4 + bytes);
-    if (storage.size() < needed)
+    auto &bindings = context.impl->bound;
+    bool &bound = vertex_shader ? bindings.vertex_uniforms_bound : bindings.fragment_uniforms_bound;
+    if (storage.size() < needed) {
         storage.resize(needed, 0);
+        bound = false;
+    }
     const uint8_t *source = data.get(mem);
-    if (source && bytes)
-        memcpy(storage.data() + offset * 4, source, bytes);
+    if (source && bytes) {
+        uint8_t *dest = storage.data() + offset * 4;
+        if (bound && std::memcmp(dest, source, bytes) == 0)
+            return;
+        std::memcpy(dest, source, bytes);
+        bound = false;
+    }
 }
 
 // ---------------------------------------------------------------- draws
@@ -919,6 +952,9 @@ static void draw_impl(MetalContext &context, SceGxmPrimitiveType type, SceGxmInd
 
     // the game's uniform buffers
     const auto bind_uniforms = [&](std::vector<uint8_t> &storage, bool vertex) {
+        bool &already_bound = vertex ? bound.vertex_uniforms_bound : bound.fragment_uniforms_bound;
+        if (already_bound)
+            return true;
         static const uint8_t zeros[16] = {};
         const void *data = storage.empty() ? zeros : storage.data();
         const uint32_t size = storage.empty() ? 16 : static_cast<uint32_t>(storage.size());
@@ -929,14 +965,18 @@ static void draw_impl(MetalContext &context, SceGxmPrimitiveType type, SceGxmInd
                 [encoder setFragmentBytes:data length:size atIndex:FRAGMENT_UNIFORM_BUFFER];
         } else {
             const Allocation allocation = impl.transient.upload(data, size);
+            if (!allocation.buffer)
+                return false;
             if (vertex)
                 [encoder setVertexBuffer:allocation.buffer offset:allocation.offset atIndex:VERTEX_UNIFORM_BUFFER];
             else
                 [encoder setFragmentBuffer:allocation.buffer offset:allocation.offset atIndex:FRAGMENT_UNIFORM_BUFFER];
         }
+        already_bound = true;
+        return true;
     };
-    bind_uniforms(ctx.vertex_uniforms, true);
-    bind_uniforms(ctx.fragment_uniforms, false);
+    if (!bind_uniforms(ctx.vertex_uniforms, true) || !bind_uniforms(ctx.fragment_uniforms, false))
+        return;
 
     // textures
     {

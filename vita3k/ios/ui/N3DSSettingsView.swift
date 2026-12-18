@@ -30,6 +30,7 @@ struct N3DSSettingsView: View {
     @AppStorage("n3ds.touchReach") private var touchReach = "near"
     @AppStorage("n3ds.floatingStick") private var floatingStick = true
     @State private var controlStyle = N3DSSettings.controlStyle
+    @AppStorage("n3ds.adaptiveResolution") private var adaptiveResolution = false
     @AppStorage("n3ds.coolDown") private var coolDown = true
     @AppStorage("n3ds.ffSpeed") private var fastForwardSpeed = "200"
     @State private var landscapeLayout = N3DSSettings.landscapeLayout
@@ -219,6 +220,11 @@ struct N3DSSettingsView: View {
                 Toggle("Draw one eye only (no 3D)", isOn: flag("disable_right_eye_render"))
                 Toggle("Match the screen's refresh", isOn: flag("match_display"))
                 Toggle("Shader JIT", isOn: flag("use_shader_jit"))
+                Toggle("Adaptive resolution", isOn: $adaptiveResolution)
+                if adaptiveResolution {
+                    Text("Uses your custom resolution as a ceiling. After sustained slowdown, steps down one level at a time and tests a higher level after 30 seconds at full speed. Your saved resolution stays the same.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Toggle("Cool down when hot", isOn: $coolDown)
                 Picker("Fast forward speed", selection: $fastForwardSpeed) {
                     Text("150%").tag("150")

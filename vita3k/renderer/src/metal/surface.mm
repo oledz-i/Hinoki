@@ -103,6 +103,8 @@ ColorSurface *SurfaceCache::retrieve_color_for_framebuffer(const SceGxmColorSurf
     const uint32_t width = std::max(1u, static_cast<uint32_t>(original_width * res));
     const uint32_t height = std::max(1u, static_cast<uint32_t>(original_height * res));
 
+    if (width > 16384 || height > 16384)
+        return nullptr;
     const SceGxmColorBaseFormat base_format = gxm::get_base_format(color.colorFormat);
     const MTLPixelFormat pixel_format = surface_pixel_format(base_format, color.gamma != 0, impl->native_rgba4);
     const SurfaceTiling tiling = tiling_of(color.surfaceType);
@@ -188,6 +190,10 @@ DepthSurface *SurfaceCache::retrieve_depth_for_framebuffer(Address address, uint
     }
 
     DepthSurface &target = depths[address];
+    if (width > 16384 || height > 16384) {
+        target = {};
+        return &target;
+    }
     MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
                                                                                          width:std::max(1u, width)
                                                                                         height:std::max(1u, height)
@@ -303,7 +309,7 @@ id<MTLTexture> SurfaceCache::retrieve_color_as_texture(const SceGxmTexture &text
     if (whole && surface.texture != current_target)
         return view_of(surface, requested, swizzle);
 
-    if (start_x >= surface.width || start_y >= surface.height)
+    if (width > 16384 || height > 16384 || start_x >= surface.width || start_y >= surface.height)
         return nil;
 
     // a part of the surface, or the target being drawn: a copy of it

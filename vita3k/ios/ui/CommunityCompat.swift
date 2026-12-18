@@ -136,7 +136,7 @@ final class CommunityCompat: ObservableObject {
     static let vitaBools = ["high-accuracy", "texture-cache", "async-shaders", "shader-cache", "cpu-opt", "v-sync", "fps-hack",
                             "disable-surface-sync", "stretch-display", "widescreen", "frame-generation"]
     static let vitaChoices: [String: [String]] = [
-        "resolution-multiplier": ["0.5", "0.75", "1.0", "1.5", "2.0", "2.5", "3.0", "4.0"],
+        "resolution-multiplier": VitaResolution.factors.map { String($0) },
         "screen-filter": ["Nearest", "Bilinear", "Bicubic", "FXAA", "SMAA", "FSR", "MetalFX"],
         "anisotropic-filtering": ["1", "2", "4", "8", "16"],
         "memory-mapping-mode": MemoryMappingMode.allCases.map(\.rawValue),

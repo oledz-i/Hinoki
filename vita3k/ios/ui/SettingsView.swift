@@ -733,7 +733,7 @@ struct EmulationSections: View {
     @AppStorage("v3k.nativeTextures") private var nativeTextures = true
     @State private var confirmClearShaders = false
 
-    private let resolutions: [Double] = [0.5, 0.75, 1, 1.5, 2, 2.5, 3, 4]
+    private let resolutions = VitaResolution.factors
     private let anisotropy = [1, 2, 4, 8, 16]
     private let filters = ["Nearest", "Bilinear", "Bicubic", "FXAA", "SMAA", "FSR", "MetalFX"]
 
@@ -754,7 +754,7 @@ struct EmulationSections: View {
         } header: {
             Text("Resolution & frame rate")
         } footer: {
-            Text("Higher than 1× is sharper but harder on the GPU (more heat, lower FPS). 1.5× or 2× suits most iPhones; 3× and 4× (4K) are for a TV over AirPlay or a cable, or very light games, and use a lot more memory. Applies from the next game launch.")
+            Text("Try 1.5× or 2× for speed. For a sharper picture at lower cost, pair a lower resolution with MetalFX. At 10× the GPU draws 100 times as many pixels as at 1×. Above 4×, available memory can limit the scale at launch. Check the performance overlay for the active scale.")
         }
 
         Section("Graphics") {

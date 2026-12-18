@@ -21,6 +21,7 @@
 #include "metal_impl.h"
 #include "msl_translate.h"
 
+#include <util/gpu_memory.h>
 #include <util/log.h>
 
 #include <algorithm>
@@ -281,15 +282,35 @@ std::array<id<MTLTexture>, MetalFrameGenerator::max_generated> MetalFrameGenerat
         diff_pending = false;
     }
 
-    if (width != hist_w || height != hist_h) {
+    // Keep the original picture at the requested resolution. Only the
+    // interpolation textures are bounded, using the existing prepare pass.
+    if (allocation_backoff) {
+        --allocation_backoff;
+        return result;
+    }
+    const uint32_t limit = gpu_memory::low_headroom().load(std::memory_order_relaxed) ? 960u : 1920u;
+    const double ratio = std::min(1.0, static_cast<double>(limit) / std::max(width, height));
+    const uint32_t work_w = std::max(1u, static_cast<uint32_t>(std::lround(width * ratio)));
+    const uint32_t work_h = std::max(1u, static_cast<uint32_t>(std::lround(height * ratio)));
+    if (width != last_source_width || height != last_source_height) {
+        last_source_width = width;
+        last_source_height = height;
+        history_valid = false;
+        static_pairs = 0;
         diff_pending = false;
-        create_images(width, height);
+    }
+    if (work_w != hist_w || work_h != hist_h) {
+        diff_pending = false;
+        create_images(work_w, work_h);
         history_valid = false;
         static_pairs = 0;
     }
     if (!hist[0] || !hist[1] || !luma0[0] || !luma0[1] || !luma1[0] || !luma1[1] || !field0 || !field1 || !field2) {
         // Try again after a transient allocation failure at the same resolution.
         hist_w = hist_h = 0;
+        allocation_backoff = 60;
+        hist = {};
+        intermediate = {};
         reset();
         LOG_WARN_ONCE("Frame generation (Metal): texture allocation failed, presenting the game frame");
         return result;
@@ -309,8 +330,8 @@ std::array<id<MTLTexture>, MetalFrameGenerator::max_generated> MetalFrameGenerat
     Params params{};
     params.src_offset[0] = 0;
     params.src_offset[1] = static_cast<int32_t>(offset_y);
-    params.src_size[0] = w;
-    params.src_size[1] = h;
+    params.src_size[0] = static_cast<int32_t>(width);
+    params.src_size[1] = static_cast<int32_t>(height);
     params.tex_size[0] = static_cast<int32_t>(source.width);
     params.tex_size[1] = static_cast<int32_t>(source.height);
     params.dst_size[0] = w;

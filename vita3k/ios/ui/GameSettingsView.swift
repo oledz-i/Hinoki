@@ -237,7 +237,7 @@ struct GameSettingsView: View {
         _compression = StateObject(wrappedValue: GameCompressionModel(system: .vita, id: app.titleId))
     }
 
-    private let resolutions: [Double] = [0.5, 0.75, 1, 1.5, 2, 2.5, 3, 4]
+    private let resolutions = VitaResolution.factors
     private let anisotropy = [1, 2, 4, 8, 16]
     private let filters = ["Nearest", "Bilinear", "Bicubic", "FXAA", "SMAA", "FSR", "MetalFX"]
 
@@ -461,6 +461,10 @@ struct GameSettingsView: View {
             if settings.custom {
                 Picker("Resolution", selection: bind(\.resolutionMultiplier, "resolution-multiplier") { String($0) }) {
                     ForEach(resolutions, id: \.self) { Text(resolutionLabel($0)).tag($0) }
+                }
+                if settings.resolutionMultiplier > 4 {
+                    Text("High resolutions may slow the game. Hinoki checks available memory at launch and may use a lower scale for this session.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Picker("Screen filter", selection: bind(\.screenFilter, "screen-filter") { $0 }) {
                     ForEach(filters, id: \.self) { Text($0).tag($0) }

@@ -621,6 +621,10 @@ final class LibraryModel: ObservableObject {
     }
 }
 
+enum VitaResolution {
+    static let factors: [Double] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8, 9, 10]
+}
+
 /// Which renderer draws PS Vita games: Vulkan through MoltenVK (the default), or the native Metal
 /// renderer (experimental). Settings › Graphics, and per game in its settings.
 enum Renderer {

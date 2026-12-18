@@ -149,6 +149,8 @@ private:
         std::array<u8, sizeof(Pica::Shader::Generator::VSUniformData)> vs_uniforms{};
         bool fs_uniforms_valid{};
         std::array<u8, sizeof(Pica::Shader::Generator::FSUniformData)> fs_uniforms{};
+        bool layout_valid{};
+        std::array<u8, sizeof(Pica::Shader::Generator::MSL::VSVertexLayout)> vertex_layout{};
         bool pica_uniforms_valid{};
         std::array<u8, sizeof(Pica::Shader::Generator::VSPicaUniformData)> pica_uniforms{};
     };

@@ -892,6 +892,10 @@ final class N3DSGameViewController: UIViewController {
     private var bottomScreenBig = false
     /// Resolution lowered while the phone is hot (the chosen one comes back when it cools)
     private var cooledDown = false
+    private var adaptiveScale: Int?
+    private var slowSamples = 0
+    private var stableSamples = 0
+    private var settleSamples = 6
     private var lastLayoutSent = ""
 
     init(app: GameApp, jit: Bool, onEnd: @escaping () -> Void) {
@@ -2152,8 +2156,10 @@ final class N3DSGameViewController: UIViewController {
         if record || (!fpsLabel.isHidden && perfTicks % 15 == 0) {
             var fps = 0.0, speed = 0.0
             v3k_n3ds_perf(&fps, &speed)
+            if record { adjustResolution(speed: speed, fps: fps) }
             if !fpsLabel.isHidden {
-                fpsLabel.text = String(format: "%.0f FPS · %.0f%%", fps, speed) + (fastForward ? " · »" : "") + (cooledDown ? " · cooling" : "")
+                let scaleText = adaptiveScale.map { " · \($0)×" } ?? ""
+                fpsLabel.text = String(format: "%.0f FPS · %.0f%%", fps, speed) + (fastForward ? " · »" : "") + (cooledDown ? " · cooling" : scaleText)
             }
             if record {
                 let frame = fps > 0 ? 1000 / fps : 0
@@ -2265,6 +2271,40 @@ final class N3DSGameViewController: UIViewController {
         showToast(L(N3DSSettings.landscapeLayouts.first { $0.0 == next }?.1 ?? ""))
     }
 
+    // Sample emulated speed once per second, independent of generated frames or HUD visibility.
+    private func adjustResolution(speed: Double, fps: Double) {
+        guard running, !cooledDown, !menuOpen else { return }
+        let ceiling = min(10, max(1, Int(N3DSSettings.effective("resolution_factor")) ?? 2))
+        guard UserDefaults.standard.bool(forKey: "n3ds.adaptiveResolution"),
+              N3DSSettings.profileDeciding("resolution_factor") == nil else {
+            if adaptiveScale != nil {
+                adaptiveScale = nil
+                v3k_n3ds_apply_setting("resolution_factor", String(ceiling))
+            }
+            return
+        }
+        guard !fastForward, !slowMotion, speedPercent == 100, !benchmark.isRunning,
+              speed.isFinite, speed > 0, fps > 0 else {
+            slowSamples = 0
+            stableSamples = 0
+            return
+        }
+        if settleSamples > 0 {
+            settleSamples -= 1
+            return
+        }
+        let scale = adaptiveScale ?? ceiling
+        slowSamples = speed < 93 && scale > 1 ? slowSamples + 1 : 0
+        stableSamples = speed >= 99 && scale < ceiling && ProcessInfo.processInfo.thermalState == .nominal ? stableSamples + 1 : 0
+        guard slowSamples >= 4 || stableSamples >= 30 else { return }
+        let next = min(ceiling, max(1, scale + (slowSamples >= 4 ? -1 : 1)))
+        adaptiveScale = next < ceiling ? next : nil
+        v3k_n3ds_apply_setting("resolution_factor", String(next))
+        slowSamples = 0
+        stableSamples = 0
+        settleSamples = 5
+    }
+
     /// Hot phone: 1x resolution until it cools down (Settings › 3DS › Cool down when hot)
     @objc private func thermalChanged() {
         DispatchQueue.main.async { [weak self] in self?.applyThermalState() }
@@ -2278,13 +2318,17 @@ final class N3DSGameViewController: UIViewController {
         let chosen = N3DSSettings.effective("resolution_factor")
         if hot && !cooledDown && chosen != "1" {
             cooledDown = true
+            slowSamples = 0
+            stableSamples = 0
+            settleSamples = 6
             // for this session only: the saved setting stays as chosen
             v3k_n3ds_apply_setting("resolution_factor", "1")
             showToast(L("The phone is hot: lower resolution until it cools down"))
         } else if !hot && cooledDown && ProcessInfo.processInfo.thermalState == .nominal {
             cooledDown = false
-            v3k_n3ds_apply_setting("resolution_factor", chosen)
-            showToast("Cooled down: resolution back to \(chosen)×")
+            let restored = adaptiveScale.map { String($0) } ?? chosen
+            v3k_n3ds_apply_setting("resolution_factor", restored)
+            showToast("Cooled down: resolution back to \(restored)×")
         }
     }
 
@@ -2757,7 +2801,7 @@ final class N3DSGameViewController: UIViewController {
         let canFrameGen = metal && N3DSFeatures.frameGeneration
         let metalFX = N3DSSettings.value("metalfx_upscale") == "1"
         let resolution = Int(N3DSSettings.effective("resolution_factor")) ?? 2
-        let resolutions = Array(1...5)
+        let resolutions = Array(1...10)
         let filter = Int(N3DSSettings.effective("texture_filter")) ?? 0
         let filters = ["None", "Anime4K", "Bicubic", "ScaleForce", "xBRZ", "MMPX"].map { L($0) }
         let showsPerf = !fpsLabel.isHidden
@@ -2806,6 +2850,13 @@ final class N3DSGameViewController: UIViewController {
     private func setForThisGame(_ key: String, _ value: String) {
         v3k_n3ds_set_game_setting(app.titleId, key, value)
         N3DSSettings.currentGame = app.titleId // reloads the game's own settings
+        if key == "resolution_factor" {
+            adaptiveScale = nil
+            slowSamples = 0
+            stableSamples = 0
+            settleSamples = 6
+            if cooledDown { return }
+        }
         v3k_n3ds_apply_setting(key, value)
     }
 

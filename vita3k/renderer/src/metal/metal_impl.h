@@ -349,6 +349,8 @@ private:
     bool history_valid = false;
 
     id<MTLBuffer> diff_buffer = nil;
+    unsigned allocation_backoff = 0;
+    uint32_t last_source_width = 0, last_source_height = 0;
     bool diff_pending = false;
     std::shared_ptr<std::atomic<bool>> diff_running = std::make_shared<std::atomic<bool>>(false);
     int static_pairs = 0;
@@ -507,6 +509,8 @@ struct VisibilityPool {
 struct EncoderBindings {
     int cull = -1;
     int fill = -1;
+    bool vertex_uniforms_bound = false;
+    bool fragment_uniforms_bound = false;
     bool has_viewport = false;
     MTLViewport viewport{};
     bool has_scissor = false;

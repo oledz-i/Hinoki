@@ -76,8 +76,13 @@
 #include <pwd.h>
 #endif
 
+#if defined(VITA3K_PLATFORM_IOS)
+#include <os/proc.h>
+#endif
+
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -347,7 +352,7 @@ static bool apply_fix_setting(Config::CurrentConfig &cc, const std::string &key,
         cc.widescreen_hack = on;
     else if (key == "resolution") {
         const float multiplier = std::strtof(value.c_str(), nullptr);
-        if (multiplier < 0.5f || multiplier > 4.0f)
+        if (!std::isfinite(multiplier) || multiplier < 0.5f || multiplier > 10.0f)
             return false;
         cc.resolution_multiplier = multiplier;
     } else if (key == "screen-filter")
@@ -868,6 +873,23 @@ void apply_renderer_config(EmuEnvState &emuenv) {
         cc.shader_cache, cc.texture_cache, cc.disable_surface_sync ? "off" : "on", cc.fps_hack, cc.cpu_opt, cc.v_sync);
 
     r.res_multiplier = cc.resolution_multiplier;
+#if defined(VITA3K_PLATFORM_IOS)
+    // Estimate multiple color, depth and scratch surfaces, leaving at least half
+    // the available space for the game. Never change the saved preference.
+    float &scale = r.res_multiplier;
+    if (!std::isfinite(scale) || scale < 0.5f)
+        scale = 1.0f;
+    if (scale > 4.0f) {
+        const uint64_t budget = os_proc_available_memory() / 2;
+        constexpr uint64_t native_bytes = 960ULL * 544 * 40;
+        unsigned limit = 4;
+        while (limit < 10 && native_bytes * (limit + 1) * (limit + 1) <= budget)
+            ++limit;
+        scale = std::min(scale, static_cast<float>(limit));
+        if (scale < cc.resolution_multiplier)
+            LOG_WARN("Vita: requested {}x, using {}x for this session given available memory", cc.resolution_multiplier, scale);
+    }
+#endif
     r.set_vsync_state(cc.v_sync);
     if (!cc.disable_surface_sync && cc.memory_mapping == "disabled")
         LOG_WARN("Surface sync is on but GPU memory mapping is off: surface sync needs memory mapping on Vulkan, so it has no effect");

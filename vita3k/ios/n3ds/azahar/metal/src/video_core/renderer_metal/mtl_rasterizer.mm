@@ -762,9 +762,14 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         [encoder setVertexBuffer:vertex_buffer.Handle()
                           offset:hw_draw->data_offset
                          atIndex:MSL::VS_BUFFER_VERTEX_DATA];
-        [encoder setVertexBytes:&hw_draw->layout
-                         length:sizeof(hw_draw->layout)
-                        atIndex:MSL::VS_BUFFER_VERTEX_LAYOUT];
+        if (!cache.layout_valid ||
+            std::memcmp(&hw_draw->layout, cache.vertex_layout.data(), sizeof(hw_draw->layout)) != 0) {
+            [encoder setVertexBytes:&hw_draw->layout
+                             length:sizeof(hw_draw->layout)
+                            atIndex:MSL::VS_BUFFER_VERTEX_LAYOUT];
+            std::memcpy(cache.vertex_layout.data(), &hw_draw->layout, sizeof(hw_draw->layout));
+            cache.layout_valid = true;
+        }
         if (!cache.pica_uniforms_valid ||
             std::memcmp(&vs_pica_data, cache.pica_uniforms.data(), sizeof(vs_pica_data)) != 0) {
             [encoder setVertexBytes:&vs_pica_data
