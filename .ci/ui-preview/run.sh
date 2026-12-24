@@ -36,6 +36,7 @@ cat > "$app/Info.plist" <<PLIST
 <key>UIDeviceFamily</key><array><integer>1</integer></array>
 </dict></plist>
 PLIST
+cp -R "$repo/.ci/ui-preview/promo" "$app/promo"
 codesign -s - --force "$app"
 
 udid="$(xcrun simctl list devices available -j | python3 -c '
@@ -55,6 +56,7 @@ echo "Simulator $udid"
 xcrun simctl boot "$udid" 2> /dev/null || true
 xcrun simctl bootstatus "$udid" -b > /dev/null
 xcrun simctl install "$udid" "$app"
+xcrun simctl status_bar "$udid" override --time 9:41 --batteryState discharging --batteryLevel 100 --wifiBars 3 --cellularBars 4 || true
 
 for scenario in ${UI_PREVIEW_SCENARIOS:-home themechange lock many app:PCSA00100 app:PCSA00101 panel:themes panel:settings panel:trophies theme:sunflower theme:forest theme:meadow theme:sunset theme:aurora theme:sakura theme:crimson brand vitapad vitamenu n3ds:hinoki n3ds:sbs n3ds:sbs-top n3ds-portrait n3ds:hinoki+classic n3ds-portrait+classic n3ds:hinoki+vita n3ds:sbs+vita n3ds-portrait+vita n3ds:hinoki@sizes n3ds:sbs@sizes n3ds-portrait@sizes deadzones screensize xdelta setup setup:3 switch switch:end switch:addons switch:cheats menu:switch}; do
     xcrun simctl terminate "$udid" org.vita3k.uipreview 2> /dev/null || true

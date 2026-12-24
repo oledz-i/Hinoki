@@ -132,8 +132,8 @@ struct PreviewApp: App {
     static var promo = false
 
     static func makeApps(count: Int) -> [GameApp] {
-        let promoNames = ["Skyward Drift", "Ember Trails", "Moonlit Harbor", "Pixel Garden", "Neon Run", "Paper Isles",
-                          "Starfall", "Tidecaller", "Lantern Road", "Cloud Atlas Racing", "Frostbite", "Hollow Peak"]
+        let promoNames = ["Night Line", "Kite Island", "Plot 12", "Low Tide", "Owl Post", "Red Lantern", "Moth Hour", "Salt Road"]
+        let promoArt = ["night", "kite", "plot", "tide", "owl", "lantern", "moth", "salt"]
         let symbols = ["paperplane.fill", "flame.fill", "moon.stars.fill", "leaf.fill", "bolt.fill", "sailboat.fill",
                        "sparkles", "drop.fill", "lamp.desk.fill", "cloud.fill", "snowflake", "mountain.2.fill"]
         let realNames = ["Gravity Rush", "LittleBigPlanet PlayStation Vita", "Danganronpa Another Episode: Ultra Despair Girls",
@@ -159,7 +159,8 @@ struct PreviewApp: App {
                 }
             }
             let iconPath = folder + "/sce_sys/icon0.png"
-            try? icon.pngData()?.write(to: URL(fileURLWithPath: iconPath))
+            let art = promo ? UIImage(contentsOfFile: Bundle.main.bundlePath + "/promo/\(promoArt[i % promoArt.count]).png") : nil
+            try? (art ?? icon).pngData()?.write(to: URL(fileURLWithPath: iconPath))
             if i % 2 == 0 {
                 let pic = UIGraphicsImageRenderer(size: CGSize(width: 960, height: 544)).image { ctx in
                     color.withAlphaComponent(0.8).setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 960, height: 544))
@@ -238,7 +239,7 @@ struct SwitchPagePreview: View {
         let save = SwitchFolders.root.appendingPathComponent("nand/user/save/0000000000000000/\(String(repeating: "A", count: 32))/\(title)")
         try? files.createDirectory(at: save, withIntermediateDirectories: true)
         try? Data(count: 20_000).write(to: save.appendingPathComponent("save.dat"))
-        game = GameApp(titleId: id, title: "Kite Island", version: "", category: "switch", iconPath: "", path: file.path,
+        game = GameApp(titleId: id, title: "Kite Island", version: "", category: "switch", iconPath: PreviewApp.promo ? Bundle.main.bundlePath + "/promo/kite.png" : "", path: file.path,
                        lastPlayed: Int64(Date().timeIntervalSince1970) - 7200, playTime: 9_000, customConfig: false, compat: -1, compatIssue: 0)
     }
 
