@@ -184,7 +184,7 @@ struct PreviewApp: App {
             }
             return GameApp(titleId: id, title: names[i % names.count], version: "01.00", category: promo && (i == 1 || i == 5) ? "switch" : promo && (i == 2 || i == 6) ? "3ds" : "gd", iconPath: iconPath, path: id,
                            lastPlayed: Int64(Date().timeIntervalSince1970) - Int64(i * 3600), playTime: Int64(i * 2700), customConfig: false,
-                           compat: i % 7, compatIssue: 0)
+                           compat: promo ? 6 : i % 7, compatIssue: 0)
         }
     }
 }
@@ -300,8 +300,17 @@ struct LibraryPreview: View {
     }
 
     var body: some View {
-        LibraryView().onAppear {
-            if part != "empty" { model.apps = apps }
+        Group {
+            if part == "empty-check" {
+                ZStack { AnimatedBackground().ignoresSafeArea(); ReadyChecklist() }
+            } else {
+                LibraryView()
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            model.reload()
+            if !part.hasPrefix("empty") { model.apps = apps }
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { show() }
         }
     }
@@ -314,7 +323,9 @@ struct LibraryPreview: View {
                 SessionRecap.Recap(titleId: game.titleId, title: game.title, is3DS: false, ended: Date(), seconds: 2520, averageFPS: fps, lowFPS: fps - 2,
                                    averageOutputFPS: 60, hitches: hitches, batteryUsed: 9, peakThermal: 0, renderer: renderer)
             }
-            model.recap = recap("metal", 30, 24)
+            for delay in 0..<8 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + Double(delay) * 5) { model.recap = recap("metal", 30, 24) }
+            }
         case "crash":
             model.crashGuardPrompt = CrashGuard.Prompt(app: game, stateSlot: nil, skipMods: false, crash: CrashGuard.Crash(count: 1, at: Date(), early: true))
         case "resume":
