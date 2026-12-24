@@ -61,7 +61,7 @@ int main(int argc, char** argv) { @autoreleasepool {
             [cb commit]; [cb waitUntilCompleted]; if (cb.error) { printf("%s failed: %s\n", name.UTF8String, cb.error.localizedDescription.UTF8String); return 1; }
             px[k].resize(N * N * 4); [color getBytes:px[k].data() bytesPerRow:N * 4 fromRegion:MTLRegionMake2D(0, 0, N, N) mipmapLevel:0]; dz[k].assign(N * N, 0); if (has_depth) memcpy(dz[k].data(), back.contents, N * N * 4);
         }
-        int off = 0, most = 0, offz = 0; for (int i = 0; i < N * N; i++) { int m = 0; for (int c = 0; c < 4; c++) m = std::max(m, abs(px[0][i * 4 + c] - px[1][i * 4 + c])); most = std::max(most, m); off += m > 4; offz += std::fabs(dz[0][i] - dz[1][i]) > 1e-4f; drawn += px[0][i * 4] != 51 || px[0][i * 4 + 1] != 230; }
+        int off = 0, most = 0, offz = 0; for (int i = 0; i < N * N; i++) { int m = 0; for (int c = 0; c < 4; c++) m = std::max(m, abs(px[0][i * 4 + c] - px[1][i * 4 + c])); most = std::max(most, m); off += m > 4; offz += std::fabs(dz[0][i] - dz[1][i]) > 1e-4f; drawn += abs(px[0][i * 4] - 51) > 1 || abs(px[0][i * 4 + 1] - 230) > 1; }
         worst = std::max(worst, most); if (off > N * N / 50) { if (bad++ < 12) printf("%s: %d of %d pixels differ, by %d at most\n", name.UTF8String, off, N * N, most); } if (offz > N * N / 50) { if (badDepth++ < 12) printf("%s: depth differs in %d pixels\n", name.UTF8String, offz); } cases++;
     } }
     std::sort(each.begin(), each.end());
