@@ -17,7 +17,8 @@ struct PreviewApp: App {
         PreviewApp.promo = requested.hasSuffix("+promo")
         scenario = PreviewApp.promo ? String(requested.dropLast(6)) : requested
         let defaults = UserDefaults.standard
-        defaults.set(true, forKey: "v3k.vitaHome")
+        defaults.set(!requested.hasPrefix("lib"), forKey: "v3k.vitaHome")
+        defaults.set(false, forKey: "v3k.musicEnabled")
         defaults.set(scenario == "lock", forKey: "v3k.vitaHome.lockScreen")
         defaults.set(scenario.hasPrefix("theme:") ? "style." + scenario.dropFirst(6) : "default", forKey: "v3k.vitaHome.theme")
         apps = PreviewApp.makeApps(count: scenario == "many" ? 23 : 8)
@@ -47,7 +48,7 @@ struct PreviewApp: App {
     }
 
     /// Upright scenarios turn the simulator's window to portrait (the rest stay landscape)
-    private var portrait: Bool { scenario.hasPrefix("n3ds-portrait") || scenario.hasPrefix("setup") || scenario.hasPrefix("switch") }
+    private var portrait: Bool { scenario.hasPrefix("n3ds-portrait") || scenario.hasPrefix("setup") || scenario.hasPrefix("switch") || scenario.hasPrefix("lib") }
 
     var body: some Scene {
         WindowGroup {
@@ -74,9 +75,16 @@ struct PreviewApp: App {
             } else if scenario.hasPrefix("setup") {
                 // The first-run setup guide ("setup:<step>")
                 SetupGuideView(startAt: Int(scenario.split(separator: ":").last ?? "") ?? 0).environmentObject(model)
-            } else if scenario == "menu:switch" {
+            } else if scenario.hasPrefix("lib") {
+                LibraryPreview(part: String(scenario.split(separator: ":").last ?? ""), apps: apps).environmentObject(model)
+            } else if scenario == "hud" {
+                HUDPreview().ignoresSafeArea()
+            } else if scenario.hasPrefix("menu:vita") {
+                VitaPadPreview(openMenu: true).ignoresSafeArea().onAppear { Self.section(scenario) }
+            } else if scenario.hasPrefix("menu:switch") {
                 // the quick menu over a Switch game (the core itself isn't in this app)
                 EdenHost(game: nil).ignoresSafeArea().onAppear {
+                    Self.section(scenario)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                         guard let window = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.windows.first else { return }
                         let command: (String) -> Void = { _ in }
@@ -131,6 +139,12 @@ struct PreviewApp: App {
 
     static var promo = false
 
+    /// "menu:switch:tools": the tab the quick menu opens on
+    static func section(_ scenario: String) {
+        let sections: [String: GameQuickMenuView.Section] = ["perf": .performance, "tools": .tools, "controls": .controls]
+        GameQuickMenuView.lastSection = sections[String(scenario.split(separator: ":").last ?? "")] ?? .game
+    }
+
     static func makeApps(count: Int) -> [GameApp] {
         let promoNames = ["Night Line", "Kite Island", "Plot 12", "Low Tide", "Owl Post", "Red Lantern", "Moth Hour", "Salt Road"]
         let promoArt = ["night", "kite", "plot", "tide", "owl", "lantern", "moth", "salt"]
@@ -168,7 +182,7 @@ struct PreviewApp: App {
                 }
                 try? pic.pngData()?.write(to: URL(fileURLWithPath: folder + "/sce_sys/pic0.png"))
             }
-            return GameApp(titleId: id, title: names[i % names.count], version: "01.00", category: "gd", iconPath: iconPath, path: id,
+            return GameApp(titleId: id, title: names[i % names.count], version: "01.00", category: promo && (i == 1 || i == 5) ? "switch" : promo && (i == 2 || i == 6) ? "3ds" : "gd", iconPath: iconPath, path: id,
                            lastPlayed: Int64(Date().timeIntervalSince1970) - Int64(i * 3600), playTime: Int64(i * 2700), customConfig: false,
                            compat: i % 7, compatIssue: 0)
         }
@@ -266,4 +280,84 @@ struct SwitchPagePreview: View {
         if let list = view as? UIScrollView, list.contentSize.height > list.bounds.height { return list }
         return view.subviews.lazy.compactMap { Self.list(in: $0) }.first
     }
+}
+
+/// The library with one of its cards or questions
+struct LibraryPreview: View {
+    let part: String
+    let apps: [GameApp]
+    @EnvironmentObject var model: LibraryModel
+
+    init(part: String, apps: [GameApp]) {
+        self.part = part
+        self.apps = apps
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: "v3k.liveSession")
+        defaults.set("recent", forKey: "v3k.librarySort")
+        SetupGuide.finish()
+        WhatsNew.markSeen()
+        Updater.shared.autoCheck = false
+    }
+
+    var body: some View {
+        LibraryView().onAppear {
+            if part != "empty" { model.apps = apps }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { show() }
+        }
+    }
+
+    private func show() {
+        let game = apps[0]
+        switch part {
+        case "recap":
+            func recap(_ renderer: String, _ fps: Double, _ hitches: Int) -> SessionRecap.Recap {
+                SessionRecap.Recap(titleId: game.titleId, title: game.title, is3DS: false, ended: Date(), seconds: 2520, averageFPS: fps, lowFPS: fps - 2,
+                                   averageOutputFPS: 60, hitches: hitches, batteryUsed: 9, peakThermal: 0, renderer: renderer)
+            }
+            model.recap = recap("metal", 30, 24)
+        case "crash":
+            model.crashGuardPrompt = CrashGuard.Prompt(app: game, stateSlot: nil, skipMods: false, crash: CrashGuard.Crash(count: 1, at: Date(), early: true))
+        case "resume":
+            let info = SaveStates.Info(titleId: game.titleId, title: game.title, appVersion: "01.00", build: "", savedAt: Date().timeIntervalSince1970 - 180, size: 0)
+            model.interruptedResume = ResumeAfterInterruption.Offer(app: game, checkpoint: SaveStates.Slot(index: 7, path: "", info: info, thumbnail: nil))
+        case "full":
+            model.lowStorageApp = (app: game, stateSlot: nil, skipMods: false, safe: nil, freeMB: 212)
+        case "cloud":
+            let now = Date().timeIntervalSince1970
+            func save(_ ago: Double, _ device: String, _ bytes: Int64) -> SaveInfo {
+                SaveInfo(modified: now - ago, device: device, title: game.title, files: 4, bytes: bytes, digest: nil, sizes: nil)
+            }
+            let question = CloudQuestion(item: CloudSaveItem(system: "PS Vita", id: game.titleId, title: game.title, local: URL(fileURLWithPath: "/"), device: "iPhone"),
+                                         reason: .firstSync, here: save(600, "iPhone", 41_000), cloud: save(90_000, "Old iPhone", 2_300_000))
+            // the words of CloudSaves.ask
+            let why = L("This device and the cloud each have a save of this game. If you just moved to this device, you probably want the cloud save.")
+            let alert = UIAlertController(title: L("Which save do you want to use?"),
+                                          message: "\(question.item.title)\n\n\(why)\n\n\(CloudSaves.describe(question))\n\n\(L("The other one is kept."))", preferredStyle: .alert)
+            for choice in CloudSaves.answers(to: question) { alert.addAction(UIAlertAction(title: choice.title, style: .default)) }
+            alert.addAction(UIAlertAction(title: L("Decide later"), style: .cancel))
+            (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.windows.first?.rootViewController?.present(alert, animated: false)
+        default: break
+        }
+    }
+}
+
+/// The performance overlay with made-up numbers, over black
+struct HUDPreview: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView {
+        let defaults = UserDefaults.standard
+        for key in ["fps", "cpu", "memory", "resolution"] { defaults.set(true, forKey: "v3k.hud." + key) }
+        for key in ["frametime", "battery", "minmax", "thermal", "shaders"] { defaults.set(false, forKey: "v3k.hud." + key) }
+        defaults.set(2, forKey: "v3k.hud.size")
+        let host = UIView(), hud = PerformanceHUDView(frame: .zero)
+        host.backgroundColor = .black
+        host.addSubview(hud)
+        hud.setActive(true)
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+            let size = hud.sizeThatFits(.zero)
+            hud.frame = CGRect(x: 80, y: 40, width: size.width, height: size.height)
+        }
+        return host
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {}
 }

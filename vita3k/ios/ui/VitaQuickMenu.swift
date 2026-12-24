@@ -65,7 +65,7 @@ final class GameQuickMenuView: UIView {
     }
 
     /// The section shown when the menu opens (the last one used)
-    private static var lastSection: Section = .game
+    static var lastSection: Section = .game
 
     private let backdrop = UIVisualEffectView(effect: nil)
     private let card = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterialDark))

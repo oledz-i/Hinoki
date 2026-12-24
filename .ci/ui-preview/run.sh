@@ -60,13 +60,13 @@ xcrun simctl status_bar "$udid" override --time 9:41 --batteryState discharging 
 
 for scenario in ${UI_PREVIEW_SCENARIOS:-home themechange lock many app:PCSA00100 app:PCSA00101 panel:themes panel:settings panel:trophies theme:sunflower theme:forest theme:meadow theme:sunset theme:aurora theme:sakura theme:crimson brand vitapad vitamenu n3ds:hinoki n3ds:sbs n3ds:sbs-top n3ds-portrait n3ds:hinoki+classic n3ds-portrait+classic n3ds:hinoki+vita n3ds:sbs+vita n3ds-portrait+vita n3ds:hinoki@sizes n3ds:sbs@sizes n3ds-portrait@sizes deadzones screensize xdelta setup setup:3 switch switch:end switch:addons switch:cheats menu:switch}; do
     xcrun simctl terminate "$udid" org.vita3k.uipreview 2> /dev/null || true
-    xcrun simctl launch "$udid" org.vita3k.uipreview -scenario "$scenario" > /dev/null
-    sleep "${UI_PREVIEW_WAIT:-5}"
+    SIMCTL_CHILD_SCN="$scenario" xcrun simctl launch "$udid" org.vita3k.uipreview -scenario "$scenario" > /dev/null
+    sleep "${UI_PREVIEW_WAIT:-5}"; sleep 5
     file="$out/$(echo "$scenario" | tr ':@' '--').png"
     xcrun simctl io "$udid" screenshot "$file" > /dev/null
     # the simulator saves the device's portrait buffer: turn the landscape ones upright
     case "$scenario" in
-        n3ds-portrait*|setup*|switch*) ;;
+        n3ds-portrait*|setup*|switch*|lib*) ;;
         *) sips -r 270 "$file" > /dev/null ;;
     esac
     echo "Screenshot $file"
