@@ -870,6 +870,41 @@ HOME at 42. **What each fix does on a phone is not known yet**; the causes are f
 - UI preview has the Switch game page, updates and DLC, cheats and the quick menu (`switch*`, `menu:switch`).
 - Tests: `.ci/tests/switch_content.swift` (files, cheats, saves, cloud) and two runs in `.ci/eden-test/run.sh` (addons, percent).
 
+### 2.37 Vita3K-Plus 1.5, diagonals, Uncharted on Metal (2 January 2027)
+
+Reported on Discord after 3.0: diagonals don't work on the touch controls (Street Fighter X Tekken), and
+Uncharted's textures are wrong on Metal.
+
+- **Diagonals.** The dead zone step clamped the squared push back to a length of 1, so a full diagonal was
+  about 70 %. `StickShape.swift` measures the larger axis for a squared push. The four arrows could not give a
+  diagonal with one thumb either: `DPadRoll` (`TouchControls.swift`) lets a thumb roll over them and takes taps
+  between two. Positions are unchanged. Test: `.ci/tests/stick_shape.swift`.
+- **Metal: three things only Vulkan did** (`renderer/src/metal/surface.mm`, `surface_cast.h`): a render target
+  read as a texture of another texel size (casts), a depth buffer sampled as a texture, and a render target whose
+  memory the game wrote again is no longer used as the texture. Test on the Mac's GPU:
+  `.ci/tests/surface_cast.mm`. That this is Uncharted's bug is read from the code; **nobody has tried it yet**.
+- **From Vita3K-Plus 1.5** (`plus/all-enhancements` up to `b5be59368`, 1 January 2027): God Eater 2 (stale JIT code
+  after late variable binding), Deus Ex (sign test), Leo's Fortune (block alignment), Sly Cooper (ATRAC9 sample
+  count), My Singing Monsters (C10, clock, dialog text), Most Wanted (pass type), Resogun (partial logic, I8MAD
+  saturation), Minecraft (full-precision texture coordinates), ModNation (X8U24 read as integers), register packing
+  that leaves the other half alone, racks of the size the firmware gives (they live in memory of ours;
+  **`sizeof(Rack)` must not change, save states check it**), an invalid ATRAC9 configuration, plugin module names.
+- **From upstream:** VMAD2's predicate, arrays in `sceGxmSetUniformDataF`, YUV422 byte order, audio that catches up
+  after a late wake-up, deferred contexts' uniforms, NP contexts (LittleBigPlanet), and smaller ones.
+- **Saves:** a file is written through a copy (the host refuses to read from a page the renderer protects), a read
+  that meets such a page goes on, a save that did not reach the disk whole is an error for the game, and the save
+  dialog fills in the details of the chosen slot.
+- **Shader translator:** `.ci/tests/shader_fuzz` feeds it random instructions. 6000 programs: 652 crashes and 453
+  invalid shaders before, none now. Run it after each change in `vita3k/shader`. The add operand of I8MAD never used
+  its selectors (upstream and Plus have the same bug): if a game's colours changed in this build, look there first.
+- Shader cache version 27: shaders are made again once.
+- **Not taken from Plus:** everything for Mali, Adreno and Turnip, the rewrites of its surface cache (Killzone's haze
+  when upscaled, Fate/EXTELLA), the event flag rescue for Resident Evil Revelations 2, the JIT warm-up, GT3's base
+  vertex, hashing of big textures, `sdslot.dat` (`27898de04`: it changes how save slots are stored, so it needs its
+  own test with cloud saves), Gundam Seed and Ninja Gaiden's hair (they repair bookkeeping only Plus has).
+- Local check in seconds: fetch the submodules and run clang with `-std=c++23 -D__cpp_concepts=202002L
+  -fsyntax-only` and the include folders (see the fuzz test's CMakeLists). CI's format check needs clang-format 22.
+
 ## 3. New lessons (do not repeat)
 
 - **nx-hbmenu does not use the GPU.** The rounds of 2.24 and 2.25 tested starting, closing and the display, not one
@@ -1427,6 +1462,8 @@ grep -n "Launching\|Game settings\|rotation\|device lost\|GPU keeps\|exited" vit
 
 - `git fetch upstream master`; `git log HEAD..upstream/master` shows what is new.
 - Cherry-pick small fixes. aca188ee (threads created during exit) was taken.
+- Last looked at: upstream 2 January 2027, Vita3K-Plus `b5be59368` (1 January 2027). Section 2.37 lists what was
+  taken and what was left.
 - Avoid the big CPU refactors (81085af7, d8329f2b) unless you can test.
 - Vita3K's compatibility DB and issues live in `Vita3K/compatibility`. Issue 155 is P4G, 1328 is
   Madden, 177 is Gravity Rush.
