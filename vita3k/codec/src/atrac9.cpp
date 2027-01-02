@@ -202,6 +202,11 @@ bool Atrac9DecoderState::decode_packet(const uint8_t *data, uint32_t bytes, std:
     return ok;
 }
 
+bool Atrac9DecoderState::is_valid_config(uint32_t config_data) {
+    // the sync byte, a zero bit, and one of the six channel layouts
+    return (config_data & 0x1FF) == 0xFE && ((config_data >> 9) & 7) < 6;
+}
+
 Atrac9DecoderState::Atrac9DecoderState(uint32_t config_data)
     : config_data(config_data) {
     const char *mode = std::getenv("V3K_NGS_AT9_PACKETS");

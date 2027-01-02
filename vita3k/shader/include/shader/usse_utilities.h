@@ -21,6 +21,8 @@
 #include <shader/usse_translator_types.h>
 #include <shader/usse_types.h>
 
+#include <bitset>
+
 struct FeatureState;
 
 namespace shader::usse::utils {
@@ -41,6 +43,11 @@ struct SpirvUtilFunctions {
 
     // the rasterized variant of a vertex program whose memory writes are split off: writes are left out
     bool drop_buffer_stores = false;
+
+    // pa registers the program has written so far
+    std::bitset<256> written_inputs;
+    // how many loops the code being translated is in
+    int loop_depth = 0;
 };
 
 spv::Id finalize(spv::Builder &b, spv::Id first, spv::Id second, const Swizzle4 swizz, spv::Id offset, const Imm4 dest_mask);

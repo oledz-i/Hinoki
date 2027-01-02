@@ -293,6 +293,7 @@ struct SceGxmFragmentProgram {
     std::atomic<uint32_t> compile_threads_on = 0;
     bool is_maskupdate;
     std::unique_ptr<renderer::FragmentProgram> renderer_data;
+    SceGxmPassType pass_type = SCE_GXM_PASS_TYPE_OPAQUE;
 };
 
 struct SceGxmNotification {

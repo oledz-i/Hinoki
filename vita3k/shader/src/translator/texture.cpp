@@ -272,6 +272,17 @@ spv::Id shader::usse::USSETranslatorVisitor::do_fetch_texture(const spv::Id tex,
     return image_sample;
 }
 
+// ModNation Racers reads the depths of its shadow maps as integers (from Vita3K-Plus)
+spv::Id shader::usse::USSETranslatorVisitor::x8u24_depth_word(const spv::Id sample) {
+    const spv::Id zero = m_b.makeCompositeConstant(type_f32_v[4], std::vector<spv::Id>(4, m_b.makeFloatConstant(0.0f)));
+    const spv::Id one = m_b.makeCompositeConstant(type_f32_v[4], std::vector<spv::Id>(4, m_b.makeFloatConstant(1.0f)));
+    spv::Id depth = m_b.createBuiltinCall(type_f32_v[4], std_builtins, GLSLstd450NClamp, { sample, zero, one });
+    depth = m_b.createBinOp(spv::OpVectorTimesScalar, type_f32_v[4], depth, m_b.makeFloatConstant(16777215.0f));
+    depth = m_b.createBuiltinCall(type_f32_v[4], std_builtins, GLSLstd450Round, { depth });
+    const spv::Id word = m_b.createUnaryOp(spv::OpConvertFToU, m_b.makeVectorType(type_ui32, 4), depth);
+    return m_b.createUnaryOp(spv::OpBitcast, type_f32_v[4], word);
+}
+
 void shader::usse::USSETranslatorVisitor::do_texture_queries(const NonDependentTextureQueryCallInfos &texture_queries) {
     Operand store_op;
     store_op.bank = RegisterBank::PRIMATTR;
@@ -279,7 +290,8 @@ void shader::usse::USSETranslatorVisitor::do_texture_queries(const NonDependentT
 
     for (auto &texture_query : texture_queries) {
         store_op.type = static_cast<DataType>(texture_query.store_type);
-        if (store_op.type == DataType::UNK) {
+        const bool integer_query = store_op.type == DataType::UNK;
+        if (integer_query) {
             // get the type from the hint
             store_op.type = texture_query.component_type;
         }
@@ -294,12 +306,34 @@ void shader::usse::USSETranslatorVisitor::do_texture_queries(const NonDependentT
         }
 
         spv::Id fetch_result = do_fetch_texture(m_b.createLoad(texture_query.sampler, spv::NoPrecision), texture_query.sampler_index, texture_query.dim, coord_inst, store_op.type, proj ? 4 : 0, 0);
+        if (integer_query && texture_query.x8u24)
+            fetch_result = x8u24_depth_word(fetch_result);
         store_op.num = texture_query.dest_offset;
 
         const Imm4 mask = (1U << texture_query.component_count) - 1;
 
         store(store_op, fetch_result, mask);
     }
+}
+
+// A texture coordinate the program passes on as it came in, at full precision: as halves, the texels of a big
+// texture atlas are off by more than their own size (thin lines over Minecraft's flowers and grass, from Vita3K-Plus)
+static spv::Id load_unchanged_coord(spv::Builder &b, const SpirvShaderParameters &params, const utils::SpirvUtilFunctions &utils, const Operand &op, const int comps) {
+    if (op.bank != RegisterBank::PRIMATTR || op.type != DataType::F16 || utils.loop_depth > 0)
+        return spv::NoResult;
+
+    for (const auto &half : params.half_coords) {
+        // (two halves in a register)
+        if (half.reg != op.num || half.comps < comps || utils.written_inputs[half.reg] || (comps > 2 && utils.written_inputs[half.reg + 1]))
+            continue;
+
+        const spv::Id coord = b.createLoad(half.input, spv::NoPrecision);
+        std::vector<spv::IdImmediate> operands{ { true, coord }, { true, coord } };
+        for (int i = 0; i < comps; i++)
+            operands.push_back({ false, static_cast<unsigned>(i) });
+        return b.createOp(spv::OpVectorShuffle, b.makeVectorType(b.makeFloatType(32), comps), operands);
+    }
+    return spv::NoResult;
 }
 
 bool USSETranslatorVisitor::smp(
@@ -412,7 +446,9 @@ bool USSETranslatorVisitor::smp(
 
     // Generate simple stuff
     // Load the coord
-    spv::Id coords = load(inst.opr.src0, coord_mask);
+    spv::Id coords = dim > 1 ? load_unchanged_coord(m_b, m_spirv_params, m_util_funcs, inst.opr.src0, dim) : spv::NoResult;
+    if (coords == spv::NoResult)
+        coords = load(inst.opr.src0, coord_mask);
 
     if (coords == spv::NoResult) {
         LOG_ERROR("Coord not loaded");
@@ -530,6 +566,8 @@ bool USSETranslatorVisitor::smp(
                     inst.opr.dest.type = smp->component_type;
 
                 spv::Id result = do_fetch_texture(m_b.createLoad(smp->id, spv::NoPrecision), smp->index, dim, { coords, static_cast<int>(DataType::F32) }, inst.opr.dest.type, lod_mode, extra1, extra2);
+                if (tb_dest_fmt[fconv_type] == DataType::UNK && smp->x8u24)
+                    result = x8u24_depth_word(result);
                 const Imm4 dest_mask = (1U << smp->component_count) - 1;
                 store(inst.opr.dest, result, dest_mask);
 
@@ -538,6 +576,8 @@ bool USSETranslatorVisitor::smp(
             m_b.endSwitch(segment_blocks);
         } else if (sb_mode == 0) {
             spv::Id result = do_fetch_texture(image_sampler, sampler.index, dim, { coords, static_cast<int>(DataType::F32) }, inst.opr.dest.type, lod_mode, extra1, extra2);
+            if (tb_dest_fmt[fconv_type] == DataType::UNK && sampler.x8u24)
+                result = x8u24_depth_word(result);
             const Imm4 dest_mask = (1U << sampler.component_count) - 1;
             store(inst.opr.dest, result, dest_mask);
         } else {
@@ -546,7 +586,10 @@ bool USSETranslatorVisitor::smp(
             std::vector<spv::Id> g4_comps;
             g4_comps.reserve(sampler.component_count);
             for (int comp = 0; comp < sampler.component_count; comp++) {
-                g4_comps.push_back(do_fetch_texture(image_sampler, sampler.index, dim, { coords, static_cast<int>(DataType::F32) }, inst.opr.dest.type, lod_mode, extra1, extra2, comp));
+                spv::Id gathered = do_fetch_texture(image_sampler, sampler.index, dim, { coords, static_cast<int>(DataType::F32) }, inst.opr.dest.type, lod_mode, extra1, extra2, comp);
+                if (tb_dest_fmt[fconv_type] == DataType::UNK && sampler.x8u24)
+                    gathered = x8u24_depth_word(gathered);
+                g4_comps.push_back(gathered);
             }
 
             if (sampler.component_count == 1) {

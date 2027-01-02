@@ -28,6 +28,12 @@
 
 #include <io/state.h>
 
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
 static const uint32_t page_size = []() -> uint32_t {
 #ifdef _WIN32
     SYSTEM_INFO system_info = {};
@@ -38,6 +44,16 @@ static const uint32_t page_size = []() -> uint32_t {
 #endif
 }();
 
+// we are filling this buffer this data, why would we have to touch some parts before ?
+// that's because host io does not work well with memory trapping and read-only buffer
+// so rewrite 1 byte of every page with its own value to trigger all possible pagefaults in this range
+// todo: call a mem function to check this instead
+static void make_writable(volatile uint8_t *data, const size_t size) {
+    for (size_t i = 0; i < size; i += page_size)
+        data[i] = data[i];
+    data[size - 1] = data[size - 1];
+}
+
 SceOff FileStats::read(void *input_data, const int element_size, const SceSize element_count) const {
     if (!wrapped_file)
         return -1;
@@ -45,23 +61,49 @@ SceOff FileStats::read(void *input_data, const int element_size, const SceSize e
     if (element_size == 0 || element_count == 0)
         return 0;
 
-    // we are filling this buffer this data, why would we have to touch some parts before ?
-    // that's because host io does not work well with memory trapping and read-only buffer
-    // so rewrite 1 byte of every page with its own value to trigger all possible pagefaults in this range
-    // todo: call a mem function to check this instead
-    volatile uint8_t *input_addr = reinterpret_cast<volatile uint8_t *>(input_data);
-    for (int i = 0; i < element_size * element_count; i += page_size)
-        input_addr[i] = input_addr[i];
-    input_addr[element_size * element_count - 1] = input_addr[element_size * element_count - 1];
+    FILE *const file = wrapped_file.get();
+    auto *const out = static_cast<uint8_t *>(input_data);
+    const size_t total = static_cast<size_t>(element_size) * element_count;
+    size_t done = 0;
+    // The renderer can protect a page again between the touch and the read (it has just uploaded a texture from
+    // it): the host then refuses the address, and the game got half a file. Touch the rest and go on.
+    for (int attempt = 0; attempt < 16; attempt++) {
+        make_writable(out + done, total - done);
+        errno = 0;
+        done += fread(out + done, 1, total - done, file);
+        if (done == total || !ferror(file) || errno != EFAULT)
+            break;
+        clearerr(file);
+    }
 
-    return fread(input_data, element_size, element_count, wrapped_file.get());
+    return static_cast<SceOff>(done / element_size);
 }
 
 SceOff FileStats::write(const void *data, const SceSize size, const int count) const {
     if (!can_write_file())
         return -1;
 
-    return fwrite(data, size, count, get_file_pointer());
+    if (size == 0 || count <= 0)
+        return 0;
+
+    // Through a buffer of ours: the data can sit in a page the renderer protects (a screenshot in a save), which the
+    // host refuses to read from, while a copy made here faults and is let through (seen by Vita3K-Plus in a save)
+    thread_local std::vector<uint8_t> copy;
+    constexpr size_t COPY_SIZE = 256 * 1024;
+    const auto *const in = static_cast<const uint8_t *>(data);
+    const size_t total = static_cast<size_t>(size) * count;
+    copy.resize(std::min(total, COPY_SIZE));
+    size_t done = 0;
+    while (done < total) {
+        const size_t part = std::min(total - done, copy.size());
+        std::memcpy(copy.data(), in + done, part);
+        const size_t written = fwrite(copy.data(), 1, part, get_file_pointer());
+        done += written;
+        if (written != part)
+            break;
+    }
+
+    return static_cast<SceOff>(done / size);
 }
 
 int FileStats::truncate(const SceSize size) const {

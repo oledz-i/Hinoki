@@ -2614,10 +2614,12 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
         // we don't need to get the vertex buffer size with memory mapping
         if (draw->index_format == SCE_GXM_INDEX_FORMAT_U16) {
             const uint16_t *const data = draw->index_data.cast<const uint16_t>().get(emuenv.mem);
-            max_index = *std::max_element(&data[0], &data[draw->vertex_count]);
+            if (data && draw->vertex_count)
+                max_index = *std::max_element(&data[0], &data[draw->vertex_count]);
         } else {
             const uint32_t *const data = draw->index_data.cast<const uint32_t>().get(emuenv.mem);
-            max_index = *std::max_element(&data[0], &data[draw->vertex_count]);
+            if (data && draw->vertex_count)
+                max_index = *std::max_element(&data[0], &data[draw->vertex_count]);
         }
         // Account for base vertex offset when computing vertex buffer size
         if (draw->base_vertex > 0)
@@ -2827,8 +2829,7 @@ EXPORT(int, sceGxmFinish, SceGxmContext *context) {
 EXPORT(SceGxmPassType, sceGxmFragmentProgramGetPassType, const SceGxmFragmentProgram *fragmentProgram) {
     TRACY_FUNC(sceGxmFragmentProgramGetPassType, fragmentProgram);
     assert(fragmentProgram);
-    STUBBED("SCE_GXM_PASS_TYPE_OPAQUE");
-    return SceGxmPassType::SCE_GXM_PASS_TYPE_OPAQUE;
+    return fragmentProgram->pass_type;
 }
 
 EXPORT(Ptr<const SceGxmProgram>, sceGxmFragmentProgramGetProgram, const SceGxmFragmentProgram *fragmentProgram) {
@@ -4710,6 +4711,27 @@ static bool is_blending(const SceGxmBlendInfo &blend) {
     return blend.colorMask != SCE_GXM_COLOR_MASK_ALL || !passes(blend.colorFunc, blend.colorSrc, blend.colorDst) || !passes(blend.alphaFunc, blend.alphaSrc, blend.alphaDst);
 }
 
+// How the program is drawn: games sort their draws by it (Most Wanted drew its fences before what is
+// behind them, as every program said it was opaque; from Vita3K-Plus)
+static SceGxmPassType fragment_pass_type(const SceGxmProgram &program, const SceGxmBlendInfo *blend_info) {
+    if (program.is_depth_replace_used())
+        return SCE_GXM_PASS_TYPE_DEPTH_REPLACE;
+    if (program.is_discard_used())
+        return SCE_GXM_PASS_TYPE_DISCARD;
+
+    const auto reads_destination = [](SceGxmBlendFunc func, SceGxmBlendFactor src, SceGxmBlendFactor dst) {
+        return func != SCE_GXM_BLEND_FUNC_NONE && (src > SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA || dst != SCE_GXM_BLEND_FACTOR_ZERO);
+    };
+    bool translucent = program.has_no_color_output();
+    if (program.is_native_color())
+        translucent |= program.is_frag_color_used();
+    else if (blend_info)
+        translucent |= blend_info->colorMask != SCE_GXM_COLOR_MASK_ALL
+            || reads_destination(blend_info->colorFunc, blend_info->colorSrc, blend_info->colorDst)
+            || reads_destination(blend_info->alphaFunc, blend_info->alphaSrc, blend_info->alphaDst);
+    return translucent ? SCE_GXM_PASS_TYPE_TRANSLUCENT : SCE_GXM_PASS_TYPE_OPAQUE;
+}
+
 // Where each of the first nine texture coordinates of the vertex program goes, 0 to 9 in order without a vertex program
 static std::array<uint8_t, 10> vertex_output_mapping(const SceGxmProgram *vertex_program) {
     std::array<uint8_t, 10> mapping = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
@@ -4752,6 +4774,7 @@ EXPORT(int, sceGxmShaderPatcherCreateFragmentProgram, SceGxmShaderPatcher *shade
     SceGxmFragmentProgram *const fp = fragmentProgram->get(mem);
     fp->is_maskupdate = false;
     fp->program = programId->program;
+    fp->pass_type = fragment_pass_type(*programId->program.get(mem), blendInfo);
 
     if (!renderer::create(fp->renderer_data, *emuenv.renderer, *programId->program.get(mem), blendInfo, emuenv.renderer->gxp_ptr_map)) {
         return RET_ERROR(SCE_GXM_ERROR_DRIVER);
@@ -4777,6 +4800,7 @@ EXPORT(int, sceGxmShaderPatcherCreateMaskUpdateFragmentProgram, SceGxmShaderPatc
 
     SceGxmFragmentProgram *const fp = fragmentProgram->get(mem);
     fp->is_maskupdate = true;
+    fp->pass_type = SCE_GXM_PASS_TYPE_MASK_UPDATE;
     fp->program = Ptr<const SceGxmProgram>(alloc_callbacked(emuenv, thread_id, shaderPatcher->params, size_mask_gxp));
     memcpy(const_cast<SceGxmProgram *>(fp->program.get(mem)), mask_gxp, size_mask_gxp);
 

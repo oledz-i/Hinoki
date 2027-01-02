@@ -19,6 +19,8 @@
 
 #include <mem/ptr.h>
 
+#include <mutex>
+#include <set>
 #include <vector>
 
 struct MemState;
@@ -30,6 +32,9 @@ struct System;
 struct State {
     Ptr<VoiceDefinition> definitions;
     std::vector<System *> systems;
+    // the guest memory allocated here for racks
+    std::mutex rack_memory_mutex;
+    std::set<Address> rack_memory;
 };
 
 bool init(State &ngs, MemState &mem);

@@ -43,6 +43,7 @@ struct SamplerInfo {
     DataType component_type;
     uint8_t component_count;
     bool is_cube;
+    bool x8u24 = false;
 };
 using SamplerMap = std::map<uint32_t, SamplerInfo>;
 
@@ -106,6 +107,14 @@ struct SpirvShaderParameters {
     spv::Id render_info_id;
     spv::Id frag_coord_id;
 
+    // pa registers filled with a texture coordinate as halves, and the input it came from
+    struct HalfCoord {
+        int reg;
+        int comps;
+        spv::Id input;
+    };
+    std::vector<HalfCoord> half_coords;
+
     // GLSL ES lacks textureQueryLod
     bool use_surface_lod = false;
 
@@ -128,6 +137,7 @@ struct NonDependentTextureQueryCallInfo {
 
     DataType component_type;
     uint8_t component_count;
+    bool x8u24 = false;
 };
 
 using NonDependentTextureQueryCallInfos = std::vector<NonDependentTextureQueryCallInfo>;

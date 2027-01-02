@@ -22,6 +22,7 @@ extern "C" {
 #include <libswresample/swresample.h>
 }
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -64,13 +65,20 @@ void Atrac9Module::on_state_change(const MemState &mem, ModuleData &data, const 
 bool Atrac9Module::decode_more_data(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, const SceNgsAT9Params *params, SceNgsAT9States *state, Atrac9LogicalState *logical, Atrac9RuntimeState *runtime, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
     const SceNgsAT9BufferParams &bufparam = params->buffer_params[state->current_buffer];
 
-    const bool config_changed = (params->config_data != logical->decoder_config);
+    // a game can leave something else in the configuration for a moment: the sound goes on with the one it has
+    // (with no valid one yet, there is nothing to play; from Vita3K-Plus)
+    const uint32_t config = Atrac9DecoderState::is_valid_config(params->config_data) ? params->config_data : logical->decoder_config;
+    if (!config) {
+        LOG_WARN_ONCE("NGS: ATRAC9 config data {:#010x} is not valid, the voice stays silent", static_cast<uint32_t>(params->config_data));
+        return false;
+    }
+    const bool config_changed = (config != logical->decoder_config);
 
     // re-create the decoder if necessary
     if (!runtime->decoder || config_changed) {
-        runtime->decoder = std::make_unique<Atrac9DecoderState>(params->config_data);
+        runtime->decoder = std::make_unique<Atrac9DecoderState>(config);
         if (config_changed) {
-            logical->decoder_config = params->config_data;
+            logical->decoder_config = config;
             std::memset(&logical->saved_state, 0, sizeof(logical->saved_state));
             logical->superframe_staging.clear();
         }
@@ -349,9 +357,11 @@ bool Atrac9Module::process(KernelState &kern, const MemState &mem, const SceUID 
 
     logical->decoded_pcm.consume_frames(samples_to_be_passed);
     // Samples count as generated when they play, not when a superframe is
-    // decoded ahead of them (games time their subtitles by it).
-    state->samples_generated_since_key_on += samples_to_be_passed * SCE_NGS_MAX_SYSTEM_CHANNELS;
-    state->samples_generated_total += samples_to_be_passed * SCE_NGS_MAX_SYSTEM_CHANNELS;
+    // decoded ahead of them (games time their subtitles by it). One per channel the rack has, as on a
+    // PS Vita (Sly Cooper's dance ran at twice its speed; from Vita3K-Plus).
+    const int32_t rack_channels = std::clamp<int32_t>(data.parent->rack->channels_per_voice, 1, SCE_NGS_MAX_SYSTEM_CHANNELS);
+    state->samples_generated_since_key_on += static_cast<int32_t>(samples_to_be_passed) * rack_channels;
+    state->samples_generated_total += static_cast<int32_t>(samples_to_be_passed) * rack_channels;
 
     return is_finished;
 }

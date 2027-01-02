@@ -470,7 +470,7 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
 
                 pa_iter_var = b.createBinOp(spv::OpFDiv, v4, pa_iter_var, res_multiplier);
             } else {
-                spv::Decoration precision = get_data_type_size(pa_dtype) < 4 ? spv::DecorationRelaxedPrecision : spv::NoPrecision;
+                spv::Decoration precision = (get_data_type_size(pa_dtype) < 4 && input_id > 0x9000) ? spv::DecorationRelaxedPrecision : spv::NoPrecision;
                 pa_iter_var = b.createVariable(precision, spv::StorageClassInput, pa_iter_type, pa_name.c_str());
                 b.addDecoration(pa_iter_var, spv::DecorationLocation, pa_loc);
 
@@ -627,6 +627,7 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
             const SceGxmTextureFormat texture_format = translation_state.is_fragment ? translation_state.hints->fragment_textures[sampler_resource_index] : translation_state.hints->vertex_textures[sampler_resource_index];
             tex_query_info.component_type = get_texture_component_type(texture_format);
             tex_query_info.component_count = get_texture_component_count(texture_format);
+            tex_query_info.x8u24 = gxm::get_base_format(texture_format) == SCE_GXM_TEXTURE_BASE_FORMAT_X8U24;
 
             // Size of this extra pa occupied
             // Force this to be PRIVATE
@@ -644,7 +645,7 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
                 b.addDecoration(tex_query_info.sampler, spv::DecorationBinding, sampler_resource_index);
                 if (translation_state.is_vulkan)
                     b.addDecoration(tex_query_info.sampler, spv::DecorationDescriptorSet, program.is_vertex() ? 2 : 3);
-                samplers[sampler_resource_index] = { tex_query_info.sampler, sampler_resource_index, tex_query_info.component_type, tex_query_info.component_count, (dim_type == spv::DimCube) };
+                samplers[sampler_resource_index] = { tex_query_info.sampler, sampler_resource_index, tex_query_info.component_type, tex_query_info.component_count, (dim_type == spv::DimCube), tex_query_info.x8u24 };
             } else {
                 tex_query_info.sampler = samplers[sampler_resource_index].id;
             }
@@ -1281,7 +1282,8 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
             sampler.index,
             get_texture_component_type(texture_format),
             get_texture_component_count(texture_format),
-            sampler.is_cube
+            sampler.is_cube,
+            gxm::get_base_format(texture_format) == SCE_GXM_TEXTURE_BASE_FORMAT_X8U24
         };
 
         if (translation_state.is_vulkan) {
@@ -2180,7 +2182,10 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
         for (auto &var_to_reg : translation_state.var_to_regs) {
             create_input_variable(b, parameters, utils, features, translation_state, "", var_to_reg.pa ? RegisterBank::PRIMATTR : RegisterBank::SECATTR,
                 var_to_reg.offset, spv::NoResult, var_to_reg.size, var_to_reg.var, var_to_reg.dtype, var_to_reg.convert_to_float);
+            if (program.is_fragment() && var_to_reg.pa && var_to_reg.dtype == DataType::F16)
+                parameters.half_coords.push_back({ static_cast<int>(var_to_reg.offset), static_cast<int>(var_to_reg.size), var_to_reg.var });
         }
+        utils.written_inputs.reset();
 
         // widescreen hack: move 2D draws anchored to a projected 3D point (a player marker) with the widened view.
         // Only when attribute register 0 is a float position; the shift is 0 except for those draws.
