@@ -2832,7 +2832,7 @@ EXPORT(int, sceGxmFinish, SceGxmContext *context) {
 EXPORT(SceGxmPassType, sceGxmFragmentProgramGetPassType, const SceGxmFragmentProgram *fragmentProgram) {
     TRACY_FUNC(sceGxmFragmentProgramGetPassType, fragmentProgram);
     assert(fragmentProgram);
-    return fragmentProgram->pass_type;
+    return static_cast<SceGxmPassType>(static_cast<uint32_t>(fragmentProgram->pass_type) << 24);
 }
 
 EXPORT(Ptr<const SceGxmProgram>, sceGxmFragmentProgramGetProgram, const SceGxmFragmentProgram *fragmentProgram) {
@@ -4711,7 +4711,7 @@ EXPORT(int, sceGxmShaderPatcherCreateFragmentProgram, SceGxmShaderPatcher *shade
     SceGxmFragmentProgram *const fp = fragmentProgram->get(mem);
     fp->is_maskupdate = false;
     fp->program = programId->program;
-    fp->pass_type = fragment_pass_type(*programId->program.get(mem), blendInfo);
+    fp->pass_type = fragment_pass_type(*programId->program.get(mem), blendInfo) >> 24;
 
     if (!renderer::create(fp->renderer_data, *emuenv.renderer, *programId->program.get(mem), blendInfo, emuenv.renderer->gxp_ptr_map)) {
         return RET_ERROR(SCE_GXM_ERROR_DRIVER);
@@ -4737,7 +4737,7 @@ EXPORT(int, sceGxmShaderPatcherCreateMaskUpdateFragmentProgram, SceGxmShaderPatc
 
     SceGxmFragmentProgram *const fp = fragmentProgram->get(mem);
     fp->is_maskupdate = true;
-    fp->pass_type = SCE_GXM_PASS_TYPE_MASK_UPDATE;
+    fp->pass_type = SCE_GXM_PASS_TYPE_MASK_UPDATE >> 24;
     fp->program = Ptr<const SceGxmProgram>(alloc_callbacked(emuenv, thread_id, shaderPatcher->params, size_mask_gxp));
     memcpy(const_cast<SceGxmProgram *>(fp->program.get(mem)), mask_gxp, size_mask_gxp);
 
@@ -6290,6 +6290,8 @@ bool gxm_load(EmuEnvState &emuenv, state::Reader &in) {
             SceGxmFragmentProgram *program = program_ptr.get(mem);
             new (&program->renderer_data) std::unique_ptr<renderer::FragmentProgram>();
             program->compile_threads_on = 0;
+            // (older states do not have it)
+            program->pass_type = fragment_pass_type(*key.program.get(mem), has_blend ? &blend : nullptr) >> 24;
             if (!renderer::create(program->renderer_data, renderer, *key.program.get(mem), has_blend ? &blend : nullptr, renderer.gxp_ptr_map)) {
                 in.fail(fmt::format("fragment program {} could not be made again", log_hex(program_ptr.address())));
                 return false;
@@ -6301,6 +6303,7 @@ bool gxm_load(EmuEnvState &emuenv, state::Reader &in) {
         SceGxmFragmentProgram *program = Ptr<SceGxmFragmentProgram>(address).get(mem);
         new (&program->renderer_data) std::unique_ptr<renderer::FragmentProgram>();
         program->compile_threads_on = 0;
+        program->pass_type = SCE_GXM_PASS_TYPE_MASK_UPDATE >> 24;
         if (!renderer::create(program->renderer_data, renderer, *program->program.get(mem), nullptr, renderer.gxp_ptr_map)) {
             in.fail(fmt::format("mask program {} could not be made again", log_hex(address)));
             return false;

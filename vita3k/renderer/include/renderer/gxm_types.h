@@ -292,9 +292,12 @@ struct SceGxmFragmentProgram {
     // only necessary with async compilation
     std::atomic<uint32_t> compile_threads_on = 0;
     bool is_maskupdate;
+    // the high byte of its SceGxmPassType. It fits in the gap after is_maskupdate: the size and the place of
+    // renderer_data must stay, games keep these objects in their own memory and save states hold that memory
+    uint8_t pass_type = SCE_GXM_PASS_TYPE_OPAQUE >> 24;
     std::unique_ptr<renderer::FragmentProgram> renderer_data;
-    SceGxmPassType pass_type = SCE_GXM_PASS_TYPE_OPAQUE;
 };
+static_assert(sizeof(SceGxmFragmentProgram) == 24);
 
 struct SceGxmNotification {
     Ptr<uint32_t> address;
