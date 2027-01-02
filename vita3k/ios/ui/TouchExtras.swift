@@ -221,21 +221,11 @@ enum TouchTuning {
         }
     }
 
-    /// A touch stick push with the dead zone, then the dead-zone skip applied (direction kept, at most a
-    /// full push). The settings are read once and kept (this runs on every finger movement).
-    @MainActor static func shaped(_ x: CGFloat, _ y: CGFloat, skip: CGFloat? = nil, dead: CGFloat? = nil) -> (CGFloat, CGFloat) {
+    /// A touch stick push with the dead zone, then the dead-zone skip applied (see StickShape). The
+    /// settings are read once and kept (this runs on every finger movement).
+    @MainActor static func shaped(_ x: CGFloat, _ y: CGFloat, skip: CGFloat? = nil, dead: CGFloat? = nil, square: Bool = false) -> (CGFloat, CGFloat) {
         let tuned = StickZones.current
-        let skip = skip ?? tuned.touchSkip
-        let dead = dead ?? tuned.touchDead
-        let length = sqrt(x * x + y * y)
-        guard length > 0.001 else { return (0, 0) }
-        var clamped = min(length, 1)
-        if dead > 0 {
-            guard clamped > dead else { return (0, 0) }
-            clamped = (clamped - dead) / (1 - dead)
-        }
-        let out = skip > 0 ? skip + (1 - skip) * clamped : clamped
-        return (x / length * out, y / length * out)
+        return StickShape.shaped(x, y, skip: skip ?? tuned.touchSkip, dead: dead ?? tuned.touchDead, square: square)
     }
 }
 

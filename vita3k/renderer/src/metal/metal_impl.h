@@ -168,6 +168,24 @@ struct ColorSurface {
         id<MTLTexture> view = nil;
     };
     std::vector<Copy> copies;
+    // it read as a texture with another texel size
+    struct Cast {
+        uint32_t x = 0, y = 0, width = 0, height = 0;
+        SceGxmColorBaseFormat format = SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8;
+        MTLPixelFormat pixel_format = MTLPixelFormatInvalid;
+        uint64_t swizzle = 0;
+        id<MTLTexture> texture = nil;
+        id<MTLTexture> view = nil;
+        uint64_t copied_scene = 0;
+    };
+    std::vector<Cast> casts;
+    // The game's own writes to its memory since the last scene that drew into it (set from the
+    // memory protection's callback, on the thread that wrote)
+    struct Watch {
+        std::atomic<bool> dirty{ false };
+        std::atomic<bool> unprotected{ false };
+    };
+    std::shared_ptr<Watch> watch = std::make_shared<Watch>();
 };
 
 struct DepthSurface {
@@ -176,7 +194,26 @@ struct DepthSurface {
     uint32_t height = 0;
     bool initialized = false;
     uint64_t last_used_frame = 0;
+    // as the game sees it, in samples
+    uint32_t memory_width = 0;
+    uint32_t memory_height = 0;
+    uint32_t stride_samples = 0;
+    uint32_t total_bytes = 0;
+    uint32_t samples_per_texel_x = 1;
+    uint32_t samples_per_texel_y = 1;
+    SurfaceTiling tiling = SurfaceTiling::Tiled;
+    bool has_depth = false;
+    // copies sampled while it is drawn into, or as a texture of another size or position
+    struct Copy {
+        uint32_t x = 0, y = 0, width = 0, height = 0;
+        id<MTLTexture> texture = nil;
+        uint64_t copied_scene = 0;
+    };
+    std::vector<Copy> copies;
 };
+
+// Set while this thread writes a finished scene back to the game's memory: not a write of the game
+bool &writing_surface_back();
 
 struct SurfaceLookup {
     id<MTLTexture> texture = nil;
@@ -191,12 +228,15 @@ public:
     std::map<Address, DepthSurface> depths;
 
     // the color surface the scene draws into (created if needed)
-    ColorSurface *retrieve_color_for_framebuffer(const SceGxmColorSurface &surface, uint64_t scene);
+    ColorSurface *retrieve_color_for_framebuffer(MemState &mem, const SceGxmColorSurface &surface, uint64_t scene);
     // a depth/stencil texture for this guest depth buffer
-    DepthSurface *retrieve_depth_for_framebuffer(Address address, uint32_t width, uint32_t height);
+    DepthSurface *retrieve_depth_for_framebuffer(const SceGxmDepthStencilSurface &surface, uint32_t width, uint32_t height,
+        uint32_t samples_per_texel_x, uint32_t samples_per_texel_y);
     // a texture the game samples that sits on a color surface; nil if it isn't one
     id<MTLTexture> retrieve_color_as_texture(const SceGxmTexture &texture, SceGxmColorBaseFormat base_format,
         MetalContextImpl &ctx, uint64_t scene, id<MTLTexture> current_target);
+    // a texture the game samples that sits on a depth buffer (shadow maps, soft particles); nil if it isn't one
+    id<MTLTexture> retrieve_depth_as_texture(const SceGxmTexture &texture, MetalContextImpl &ctx, uint64_t scene);
     // the frame to show: the surface holding it and the part of it to show
     id<MTLTexture> retrieve_for_presentation(Address address, uint32_t pitch, uint32_t &width, uint32_t &height, uint32_t &offset_y);
     void new_frame(uint64_t frame);
@@ -208,6 +248,10 @@ private:
     // Screenshots can select a surface from outside the render thread.
     std::mutex color_mutex;
     std::mutex view_mutex;
+    id<MTLComputePipelineState> cast_pipeline = nil;
+    bool cast_failed = false;
+    id<MTLTexture> cast_surface(ColorSurface &surface, ColorSurface::Cast wanted, uint32_t start_byte, uint32_t start_row,
+        const vk::ComponentMapping &swizzle, MetalContextImpl &ctx, uint64_t scene);
 };
 
 // ---------------------------------------------------------------- pipelines (pipeline.mm)

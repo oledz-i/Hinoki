@@ -10,6 +10,9 @@ on:
       - '.ci/tests/crash_guard.swift'
       - '.ci/tests/switch_content.swift'
       - '.ci/tests/metal_picture.swift'
+      - '.ci/tests/stick_shape.swift'
+      - '.ci/tests/surface_cast.mm'
+      - 'vita3k/renderer/src/metal/surface_cast.h'
       - '.github/workflows/cloud-saves.yml'
   workflow_dispatch:
 
@@ -29,6 +32,10 @@ jobs:
           /tmp/guard
           xcrun swiftc -swift-version 5 -parse-as-library vita3k/ios/ui/CloudSync.swift vita3k/ios/ui/SwitchContent.swift .ci/tests/switch_content.swift -o /tmp/content
           /tmp/content
+          xcrun swiftc -swift-version 5 -parse-as-library vita3k/ios/ui/StickShape.swift .ci/tests/stick_shape.swift -o /tmp/stick
+          /tmp/stick
+          xcrun clang++ -std=c++20 -fobjc-arc -framework Metal -framework Foundation -I vita3k/renderer/src/metal .ci/tests/surface_cast.mm -o /tmp/cast
+          /tmp/cast
       - if: always()
         run: |
           xcrun --sdk iphonesimulator swiftc -typecheck -target arm64-apple-ios15.0-simulator -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \

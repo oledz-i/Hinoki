@@ -63,7 +63,10 @@ bool MetalTextureCache::init(bool hashless_texture_cache, const fs::path &textur
     support_dxt = state.impl->supports_bc;
     const char *pvrtc_env = getenv("V3K_NATIVE_PVRTC");
     support_pvrt = !(pvrtc_env && pvrtc_env[0] == '0');
-    support_depth_linear_filtering = true;
+    // (32-bit depth is filtered by the newest Apple GPUs only)
+    support_depth_linear_filtering = false;
+    if (@available(iOS 14.0, macOS 11.0, *))
+        support_depth_linear_filtering = device.supports32BitFloatFiltering;
     support_e5rgb9 = true;
     support_a2rgb10 = true;
     support_x8d24 = false;
@@ -386,9 +389,14 @@ static void sync_texture_impl(MetalContext &context, MemState &mem, std::size_t 
     if (!is_cube && renderer::texture::convert_base_texture_format_to_base_color_format(base_format, color_format)) {
         view = impl.surfaces.retrieve_color_as_texture(texture, color_format, ctx, impl.scene, ctx.color_texture);
     }
+    bool is_depth = false;
+    if (!view && !is_cube) {
+        view = impl.surfaces.retrieve_depth_as_texture(texture, ctx, impl.scene);
+        is_depth = view != nil;
+    }
 
     if (view) {
-        cache.cache_and_bind_sampler(texture, false, false);
+        cache.cache_and_bind_sampler(texture, is_depth, false);
     } else {
         cache.cache_and_bind_texture(texture, mem);
         if (cache.impl->current)

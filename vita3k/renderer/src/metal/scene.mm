@@ -75,7 +75,7 @@ static void set_context_impl(MetalContext &context, MemState &mem, MetalRenderTa
     if (color.data) {
         record.color_base_format = gxm::get_base_format(color.colorFormat);
         record.is_gamma_corrected = static_cast<bool>(color.gamma);
-        ColorSurface *surface = impl.surfaces.retrieve_color_for_framebuffer(color, impl.scene);
+        ColorSurface *surface = impl.surfaces.retrieve_color_for_framebuffer(mem, color, impl.scene);
         if (surface && surface->texture) {
             ctx.color_surface = surface;
             ctx.color_texture = surface->texture;
@@ -113,7 +113,11 @@ static void set_context_impl(MetalContext &context, MemState &mem, MetalRenderTa
     const bool memory_backed = ds_address != 0 && (ds.force_load || ds.force_store);
     ctx.depth_surface = nullptr;
     if (memory_backed) {
-        DepthSurface *surface = impl.surfaces.retrieve_depth_for_framebuffer(ds_address, rt->width, rt->height);
+        // a depth buffer is never downscaled: with MSAA resolved into the color surface it has more samples
+        const bool downscaled = record.color_surface.downscale;
+        const uint32_t samples_y = downscaled && rt->multisample_mode != SCE_GXM_MULTISAMPLE_NONE ? 2 : 1;
+        const uint32_t samples_x = downscaled && rt->multisample_mode == SCE_GXM_MULTISAMPLE_4X ? 2 : 1;
+        DepthSurface *surface = impl.surfaces.retrieve_depth_for_framebuffer(ds, rt->width, rt->height, samples_x, samples_y);
         ctx.depth_surface = surface;
         ctx.depth_texture = surface->texture;
         ctx.depth_load = ds.force_load && surface->initialized;
@@ -566,7 +570,11 @@ static bool end_scene_impl(MetalContext &context, const SceGxmNotification *vert
             deferred->fetch_add(1, std::memory_order_acq_rel);
         [ctx.command_buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
             if (sync_surface && done.status == MTLCommandBufferStatusCompleted)
+            {
+                writing_surface_back() = true;
                 write_surface_back(readback, static_cast<const uint8_t *>(staging_buffer.contents) + staging_offset, *mem);
+                writing_surface_back() = false;
+            }
             if (defer) {
                 {
                     const std::lock_guard lock(state->notification_mutex);

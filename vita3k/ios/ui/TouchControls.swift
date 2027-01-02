@@ -156,7 +156,11 @@ final class PadButtonView: UIView {
     /// A button of Hinoki's own (HOME): tapped, not a Vita button held
     var onTap: (() -> Void)?
 
-    private func setPressed(_ pressed: Bool) {
+    /// The D-pad this arrow belongs to: one thumb then rolls from arrow to arrow
+    weak var roll: DPadRoll?
+    private var rolling = false
+
+    fileprivate func setPressed(_ pressed: Bool) {
         if onTap != nil {
             backgroundColor = pressed ? pressedFill : baseFill
             if pressed && haptics { feedback.impactOccurred() }
@@ -171,12 +175,102 @@ final class PadButtonView: UIView {
         if pressed && haptics { feedback.impactOccurred() }
     }
 
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { setPressed(true) }
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let roll, let touch = touches.first, roll.begin(touch, on: self) {
+            rolling = true
+            return
+        }
+        setPressed(true)
+    }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if rolling, let touch = touches.first { roll?.move(touch) }
+    }
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if rolling {
+            rolling = false
+            roll?.end()
+            return
+        }
         setPressed(false)
         if let onTap, let touch = touches.first, bounds.insetBy(dx: -20, dy: -20).contains(touch.location(in: self)) { onTap() }
     }
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { setPressed(false) }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if rolling {
+            rolling = false
+            roll?.end()
+            return
+        }
+        setPressed(false)
+    }
+}
+
+/// The four arrows as one D-pad: a thumb between two of them holds both, and rolls from one to the next
+/// without lifting (each arrow was a button of its own: no diagonal without a second finger). Only while
+/// they stand as a cross; arrows moved apart one by one stay single buttons.
+@MainActor
+final class DPadRoll {
+    /// In StickShape.Direction's order
+    private let arrows: [PadButtonView]
+    private var held: Set<StickShape.Direction> = []
+    private var tracking = false
+
+    init(up: PadButtonView, down: PadButtonView, left: PadButtonView, right: PadButtonView) {
+        arrows = [up, down, left, right]
+        for arrow in arrows { arrow.roll = self }
+    }
+
+    private var centre: CGPoint {
+        CGPoint(x: arrows.map(\.center.x).reduce(0, +) / 4, y: arrows.map(\.center.y).reduce(0, +) / 4)
+    }
+
+    private var isCross: Bool {
+        guard arrows.allSatisfy({ !$0.isHidden && $0.alpha > 0.01 && $0.bounds.width > 0 }) else { return false }
+        let centre = centre, size = arrows[0].frame.width
+        for (arrow, way) in zip(arrows, [CGPoint(x: 0, y: -1), CGPoint(x: 0, y: 1), CGPoint(x: -1, y: 0), CGPoint(x: 1, y: 0)]) {
+            let dx = arrow.center.x - centre.x, dy = arrow.center.y - centre.y
+            let along = dx * way.x + dy * way.y, across = abs(dx * way.y) + abs(dy * way.x)
+            guard along > size * 0.4, along < size * 1.8, across < size * 0.3 else { return false }
+        }
+        return true
+    }
+
+    /// The arrow nearest to a touch that landed in a corner between two of them
+    func arrow(betweenAt point: CGPoint) -> UIView? {
+        guard isCross else { return nil }
+        let centre = centre, dx = point.x - centre.x, dy = point.y - centre.y
+        let reach = hypot(arrows[0].center.x - centre.x, arrows[0].center.y - centre.y) + arrows[0].frame.width / 2
+        guard hypot(dx, dy) <= reach, StickShape.directions(dx: dx, dy: dy).count == 2 else { return nil }
+        return arrows.min { hypot($0.center.x - point.x, $0.center.y - point.y) < hypot($1.center.x - point.x, $1.center.y - point.y) }
+    }
+
+    func begin(_ touch: UITouch, on arrow: PadButtonView) -> Bool {
+        guard !tracking, isCross else { return false }
+        tracking = true
+        move(touch)
+        // (right at the centre no direction is meant yet but the arrow's own)
+        if held.isEmpty, let index = arrows.firstIndex(of: arrow), let way = StickShape.Direction(rawValue: index) { hold([way]) }
+        return true
+    }
+
+    func move(_ touch: UITouch) {
+        guard tracking, let area = arrows[0].superview else { return }
+        let point = touch.location(in: area), centre = centre
+        let dx = point.x - centre.x, dy = point.y - centre.y
+        // crossing the middle keeps what is held: no gap on the way from left to right
+        guard hypot(dx, dy) > arrows[0].frame.width * 0.25 else { return }
+        hold(StickShape.directions(dx: dx, dy: dy))
+    }
+
+    func end() {
+        tracking = false
+        hold([])
+    }
+
+    private func hold(_ ways: Set<StickShape.Direction>) {
+        for way in held.subtracting(ways) { arrows[way.rawValue].setPressed(false) }
+        for way in ways.subtracting(held) { arrows[way.rawValue].setPressed(true) }
+        held = ways
+    }
 }
 
 final class StickView: UIView {
@@ -292,21 +386,11 @@ final class StickView: UIView {
         // A thumb stops at a circle, but a real stick reports close to a square: full up with a little
         // sideways must stay full up, or games that run past a set push walk instead (Gravity Rush
         // slowed to a walk as soon as the stick leaned left or right)
-        let (sx, sy) = Self.squared(dx / radius, dy / radius)
+        let (sx, sy) = StickShape.squared(dx / radius, dy / radius)
         // Advanced touch › dead-zone skip (none by default)
-        let (x, y) = TouchTuning.shaped(sx, sy)
+        let (x, y) = TouchTuning.shaped(sx, sy, square: true)
         v3k_pad_set_axis(xAxis, Float(x))
         v3k_pad_set_axis(yAxis, Float(y))
-    }
-
-    /// The circle of the touch stick stretched onto a square, along each direction: a push keeps its
-    /// size as the larger of its two axes (a full diagonal reaches both edges)
-    static func squared(_ x: CGFloat, _ y: CGFloat) -> (CGFloat, CGFloat) {
-        let length = sqrt(x * x + y * y)
-        let larger = max(abs(x), abs(y))
-        guard length > 0.0001, larger > 0.0001 else { return (x, y) }
-        let scale = min(length / larger, 1.41421356)
-        return (min(max(x * scale, -1), 1), min(max(y * scale, -1), 1))
     }
 
     /// Mouse-style: the knob shows the push (it isn't where the finger is)
@@ -492,6 +576,7 @@ final class ControlsOverlayView: UIView {
     private let down = PadButtonView(button: Pad.down, title: "▼", fontSize: 16)
     private let left = PadButtonView(button: Pad.left, title: "◀", fontSize: 16)
     private let right = PadButtonView(button: Pad.right, title: "▶", fontSize: 16)
+    private lazy var dpadRoll = DPadRoll(up: up, down: down, left: left, right: right)
     private let triangle = PadButtonView(button: Pad.triangle, title: "△", fontSize: 22)
     private let circle = PadButtonView(button: Pad.circle, title: "○", fontSize: 22)
     private let cross = PadButtonView(button: Pad.cross, title: "✕", fontSize: 20)
@@ -595,6 +680,7 @@ final class ControlsOverlayView: UIView {
         super.init(frame: frame)
         backgroundColor = .clear
         isMultipleTouchEnabled = true
+        _ = dpadRoll
         l2.axis = 4 // SDL left trigger
         r2.axis = 5
         controls.forEach { addSubview($0) }
@@ -934,6 +1020,7 @@ final class ControlsOverlayView: UIView {
         // Touch reach: a tap just outside a button (or in a floating stick's area, near a button)
         // presses the nearest button
         let inStickArea = (hit as? StickView).map { $0.style != .fixed } ?? false
+        if editor == nil, hit === self || inStickArea, let arrow = dpadRoll.arrow(betweenAt: point) { return arrow }
         if editor == nil, touchReach != .exact, hit === self || inStickArea, let near = nearestControl(to: point) {
             return near
         }
