@@ -1669,8 +1669,9 @@ EXPORT(int, sceGxmBeginCommandList, SceGxmContext *deferredContext) {
         return RET_ERROR(SCE_GXM_ERROR_WITHIN_COMMAND_LIST);
     }
 
-    deferredContext->state.fragment_ring_buffer_used = 0;
-    deferredContext->state.vertex_ring_buffer_used = 0;
+    // Completed lists still reference their uniform ranges. Keep allocating after
+    // them until the caller binds a new buffer or a memory callback replaces it.
+    // Rewinding here lets a later list overwrite uniforms before it is rendered.
 
     // a previous call may have failed after allocating the list
     delete deferredContext->curr_command_list;
@@ -1920,7 +1921,8 @@ EXPORT(int, sceGxmColorSurfaceInit, SceGxmColorSurface *surface, SceGxmColorForm
     surface->height = static_cast<uint16_t>(height);
     surface->clip_x_max = width - 1;
     surface->clip_y_max = height - 1;
-    surface->strideInPixels = strideInPixels;
+    // A surface keeps 14 bits of the number of pixel pairs in a row
+    surface->strideInPixels = ((strideInPixels / 2 - 1) % 0x4000 + 1) * 2;
     surface->data = data;
     surface->colorFormat = colorFormat;
     surface->surfaceType = surfaceType;
@@ -2039,7 +2041,7 @@ EXPORT(int, sceGxmColorSurfaceSetGammaMode, SceGxmColorSurface *surface, SceGxmC
 EXPORT(void, sceGxmColorSurfaceSetScaleMode, SceGxmColorSurface *surface, SceGxmColorSurfaceScaleMode scaleMode) {
     TRACY_FUNC(sceGxmColorSurfaceSetScaleMode, surface, scaleMode);
     assert(surface);
-    UNIMPLEMENTED();
+    surface->downscale = scaleMode == SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE;
 }
 
 EXPORT(int, sceGxmCreateContext, const SceGxmContextParams *params, Ptr<SceGxmContext> *context) {
@@ -4024,6 +4026,7 @@ EXPORT(int, sceGxmSetDeferredContextFragmentBuffer, SceGxmContext *deferredConte
     // Use the one specified
     deferredContext->state.fragment_ring_buffer = mem;
     deferredContext->state.fragment_ring_buffer_size = size;
+    deferredContext->state.fragment_ring_buffer_used = 0;
 
     return 0;
 }
@@ -4079,6 +4082,7 @@ EXPORT(int, sceGxmSetDeferredContextVertexBuffer, SceGxmContext *deferredContext
     // Use the one specified
     deferredContext->state.vertex_ring_buffer = mem;
     deferredContext->state.vertex_ring_buffer_size = size;
+    deferredContext->state.vertex_ring_buffer_used = 0;
 
     return 0;
 }

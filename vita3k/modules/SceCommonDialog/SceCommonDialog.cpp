@@ -1345,7 +1345,16 @@ EXPORT(SceInt32, sceSaveDataDialogGetResult, SceSaveDataDialogResult *result) {
         }
         if (result->slotInfo && selected < save_dialog.slot_info.size()) {
             result_slotinfo->isExist = save_dialog.slot_info[selected].isExist;
-            result_slotinfo->slotParam = save_dialog.slot_info[selected].slotParam;
+            // The game gives the place to put the details of the chosen slot in
+            if (result_slotinfo->isExist && result_slotinfo->slotParam && selected < save_dialog.slot_id.size()) {
+                SceAppUtilSaveDataSlotParam slot_param{};
+                const SceUID fd = open_file(emuenv.io, construct_slotparam_path(save_dialog.slot_id[selected]).c_str(), SCE_O_RDONLY, emuenv.vita_fs_path, export_name);
+                if (fd >= 0) {
+                    read_file(&slot_param, emuenv.io, fd, sizeof(slot_param), export_name);
+                    close_file(emuenv.io, fd, export_name);
+                    *result_slotinfo->slotParam.get(emuenv.mem) = slot_param;
+                }
+            }
         }
         result->userdata = save_dialog.userdata;
         return 0;
