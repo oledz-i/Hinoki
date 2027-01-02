@@ -363,7 +363,7 @@ EXPORT(int, sceNetGetMacAddress, SceNetEtherAddr *addr, int flags) {
     }
     RET_NET_ERRNO(SCE_NET_ERROR_EINVAL);
 #elif defined(__unix__)
-    struct ifreq ifr {};
+    struct ifreq ifr{};
 
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
     if (sock == -1) {

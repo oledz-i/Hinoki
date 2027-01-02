@@ -401,6 +401,11 @@ bool USSETranslatorVisitor::vpck(
 
     inst.opr.dest.type = dest_data_type_table[dest_fmt];
     inst.opr.src1.type = src_data_type_table[src_fmt];
+    // (O8 is not known well enough to convert: its bytes are kept)
+    if (inst.opr.dest.type == DataType::O8)
+        inst.opr.dest.type = DataType::UINT8;
+    if (inst.opr.src1.type == DataType::O8)
+        inst.opr.src1.type = DataType::UINT8;
 
     inst.opr.dest = decode_dest(inst.opr.dest, dest_n, dest_bank_sel, dest_bank_ext, false, 7, m_second_program);
 
@@ -509,6 +514,10 @@ bool USSETranslatorVisitor::vpck(
         spv::Id source1 = load(src1, 0b11, src1_repeat_offset);
         spv::Id source2 = load(src2, 0b11, src2_repeat_offset);
         source = utils::finalize(m_b, source1, source2, inst.opr.src1.swizzle, m_b.makeIntConstant(0), dest_mask);
+        if (source == spv::NoResult) {
+            LOG_ERROR("Source not loaded");
+            return false;
+        }
     }
 
     // source is int destination is float

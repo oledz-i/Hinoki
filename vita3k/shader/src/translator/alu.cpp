@@ -438,12 +438,14 @@ spv::Id USSETranslatorVisitor::do_alu_op(Instruction &inst, const Imm4 source_ma
 
     case Opcode::VDSX:
     case Opcode::VF16DSX:
-        result = m_b.createOp(spv::OpDPdx, source_type, ids);
+        // (a vertex has no neighbour to compare with)
+        result = m_program.is_vertex() ? utils::make_uniform_vector_from_type(m_b, source_type, 0.0f) : m_b.createOp(spv::OpDPdx, source_type, ids);
         break;
 
     case Opcode::VDSY:
     case Opcode::VF16DSY:
-        result = m_b.createOp(spv::OpDPdy, source_type, ids);
+        // (a vertex has no neighbour to compare with)
+        result = m_program.is_vertex() ? utils::make_uniform_vector_from_type(m_b, source_type, 0.0f) : m_b.createOp(spv::OpDPdy, source_type, ids);
         break;
 
     case Opcode::VADD:
@@ -1724,8 +1726,15 @@ bool USSETranslatorVisitor::vdual(
     op1.opcode = op1_codes[(!comp_count_type && dual_op1_ext_vec3_or_has_w_vec4) << 3u | dual_op1];
     op2.opcode = op2_codes[dual_op2_ext << 3u | dual_op2];
 
-    const auto op1_info = op_info.at(op1.opcode);
-    const auto op2_info = op_info.at(op2.opcode);
+    const auto op1_entry = op_info.find(op1.opcode);
+    const auto op2_entry = op_info.find(op2.opcode);
+    if (op1_entry == op_info.end() || op2_entry == op_info.end()) {
+        // (this used to end the app)
+        LOG_ERROR("Unsupported dual instruction: {} and {}", disasm::opcode_str(op1.opcode), disasm::opcode_str(op2.opcode));
+        return true;
+    }
+    const auto op1_info = op1_entry->second;
+    const auto op2_info = op2_entry->second;
 
     // Unified is only part of instruction that can reference any bank. Others are internal.
     Operand unified_dest;

@@ -323,6 +323,11 @@ spv::Id USSETranslatorVisitor::vtst_impl(Instruction inst, ExtPredicate pred, in
         return spv::NoResult;
     }
 
+    if (used_comp_op == spv::OpAll) {
+        LOG_ERROR("Unsupported sign test {}", sign_test);
+        return spv::NoResult;
+    }
+
     return m_b.createOp(used_comp_op, pred_type, { lhs, rhs });
 }
 
@@ -403,6 +408,8 @@ bool USSETranslatorVisitor::vtst(
     inst.opr.dest = pred_op;
 
     const spv::Id pred_result = vtst_impl(inst, pred, zero_test, sign_test, load_mask, false);
+    if (pred_result == spv::NoResult)
+        return true;
 
     store(inst.opr.dest, pred_result);
     return true;
@@ -479,6 +486,11 @@ bool USSETranslatorVisitor::vtstmsk(
     const bool output_4 = (alu_sel == 0 && tst_mask_type == 2);
 
     spv::Id pred_result = vtst_impl(inst, pred, zero_test, sign_test, (is_vdp || output_4) ? 0b1111 : 0b1, true);
+    if (pred_result == spv::NoResult)
+        return true;
+    // a dot product gives one number, in each component
+    if (!output_4 && m_b.isVector(pred_result))
+        pred_result = m_b.createCompositeExtract(pred_result, m_b.makeBoolType(), 0);
 
     spv::Id output_type;
     spv::Id zeros;

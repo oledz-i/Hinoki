@@ -49,13 +49,15 @@ static spv::Id get_correspond_constant_with_channel(spv::Builder &b, shader::uss
     }
 
     default:
-        break;
+        // a channel that is not defined
+        LOG_WARN_ONCE("Unknown swizzle channel {}, read as 0", static_cast<int>(swizz));
+        return b.makeFloatConstant(0.0f);
     }
-
-    return spv::NoResult;
 }
 
-spv::Id finalize(spv::Builder &b, spv::Id first, spv::Id second, const Swizzle4 swizz, spv::Id offset, const Imm4 dest_mask) {
+spv::Id finalize(spv::Builder &b, spv::Id first, spv::Id second, const Swizzle4 swizz, spv::Id offset, const Imm4 write_mask) {
+    // (see load)
+    const Imm4 dest_mask = write_mask ? write_mask : 0b0001;
     if (first == spv::NoResult || second == spv::NoResult) {
         return spv::NoResult;
     }
@@ -129,8 +131,9 @@ spv::Id finalize(spv::Builder &b, spv::Id first, spv::Id second, const Swizzle4 
 size_t dest_mask_to_comp_count(shader::usse::Imm4 dest_mask) {
     std::bitset<4> bs(dest_mask);
     const auto bit_count = bs.count();
-    assert(bit_count <= 4 && bit_count > 0);
-    return bit_count;
+    assert(bit_count <= 4);
+    // (an instruction that writes nothing still reads something valid)
+    return std::max<size_t>(bit_count, 1);
 }
 
 spv::Id create_access_chain(spv::Builder &b, const spv::StorageClass storage_class, const spv::Id base, const std::vector<spv::Id> &offsets) {
@@ -850,6 +853,9 @@ spv::Id pack_one(spv::Builder &b, SpirvUtilFunctions &utils, const FeatureState 
 }
 
 static spv::Id apply_modifiers(spv::Builder &b, const SpirvUtilFunctions &utils, const shader::usse::RegisterFlags flags, spv::Id val) {
+    if (val == spv::NoResult)
+        return val;
+
     spv::Id contained_type = b.getTypeId(val);
 
     if (!b.isScalarType(contained_type)) {
@@ -890,12 +896,14 @@ static spv::Id apply_modifiers(spv::Builder &b, const SpirvUtilFunctions &utils,
     return result;
 }
 
-spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunctions &utils, const FeatureState &features, Operand op, const Imm4 dest_mask, int shift_offset) {
+spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunctions &utils, const FeatureState &features, Operand op, const Imm4 load_mask, int shift_offset) {
+    // an instruction with an empty write mask is a no-op, but its operands are still loaded
+    const Imm4 dest_mask = load_mask ? load_mask : 0b0001;
     spv::Id type_f32 = b.makeFloatType(32);
 
     if (op.bank == RegisterBank::FPCONSTANT) {
-        const bool integral_unsigned = (op.type == DataType::UINT32) || (op.type == DataType::UINT16);
-        const bool integral_signed = (op.type == DataType::INT32) || (op.type == DataType::INT16);
+        const bool integral_unsigned = is_unsigned_integer_data_type(op.type);
+        const bool integral_signed = is_signed_integer_data_type(op.type);
         std::vector<spv::Id> consts;
 
         auto handle_unexpect_swizzle = [&](const SwizzleChannel ch) {
@@ -919,10 +927,10 @@ spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunc
             case SwizzleChannel::C_H:
                 GEN_CONSTANT(0.5f);
                 break;
-            default: break;
+            default:
+                GEN_CONSTANT(0);
+                break;
             }
-
-            return spv::NoResult;
 
 #undef GEN_CONSTANT
         };
@@ -956,7 +964,8 @@ spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunc
                     consts.push_back(get_f32_from_bank(i));
                 }
             }
-        } else if ((op.type == DataType::F16) || (op.type == DataType::UINT16) || (op.type == DataType::INT16)) {
+        } else {
+            // halves, and the smaller types, for which nothing else is known
             auto get_f16_from_bank = [&](const int num) -> spv::Id {
                 const int swizz_val = static_cast<int>(op.swizzle[num]) - static_cast<int>(SwizzleChannel::C_X);
                 if (swizz_val >= 4)
@@ -1002,7 +1011,7 @@ spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunc
         if (consts.size() == 1) {
             return apply_modifiers(b, utils, op.flags, consts[0]);
         } else {
-            spv::Id result = b.makeCompositeConstant(b.makeVectorType(type_f32, static_cast<int>(consts.size())), consts);
+            spv::Id result = b.makeCompositeConstant(b.makeVectorType(b.getTypeId(consts[0]), static_cast<int>(consts.size())), consts);
             return apply_modifiers(b, utils, op.flags, result);
         }
     }
@@ -1303,6 +1312,8 @@ void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFuncti
         LOG_WARN("Source invalid");
         return;
     }
+    if (!dest_mask)
+        return;
 
     // Check for INDEX bank. INDEX bank are optimized to store an integer
     if (dest.bank == RegisterBank::INDEX || dest.bank == RegisterBank::PREDICATE) {
@@ -1311,7 +1322,11 @@ void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFuncti
         if (dest.bank == RegisterBank::INDEX) {
             dest.num -= 1;
 
-            if (!b.isIntType(source)) {
+            // an index register takes one number
+            if (!b.isScalar(source))
+                source = b.createCompositeExtract(source, unwrap_type(b, b.getTypeId(source)), 0);
+
+            if (!b.isIntType(b.getTypeId(source))) {
                 std::vector<spv::Id> ops{ source };
                 source = b.createOp(spv::OpBitcast, b.makeIntType(32), ops);
             }
@@ -1349,6 +1364,14 @@ void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFuncti
     if (!is_float_data_type(dest.type) && !b.isIntType(source_elm_type_id) && !b.isUintType(source_elm_type_id)) {
         LOG_CRITICAL("Trying to store int to float storage");
         return;
+    }
+
+    // An integer of the other sign has the same bits, but the parts of a register that are not written are read
+    // as the type of the destination and go in the same vector (a signed 16-bit source packed into bytes)
+    if (!is_float_data_type(dest.type)) {
+        const spv::Id dest_elm_type_id = is_unsigned_integer_data_type(dest.type) ? b.makeUintType(32) : b.makeIntType(32);
+        if (dest_elm_type_id != source_elm_type_id)
+            source = b.createUnaryOp(spv::OpBitcast, utils::make_vector_or_scalar_type(b, dest_elm_type_id, total_comp_source), source);
     }
 
     spv::Id type_f32 = b.makeFloatType(32);
@@ -1408,8 +1431,6 @@ void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFuncti
         // and packing it again as this one would change it (from Vita3K-Plus)
         int last_swizz_on = 4;
         if (dest.type == DataType::F16 || dest.type == DataType::C10) {
-            if (!dest_mask)
-                return;
             while (!(dest_mask & (1 << (last_swizz_on - 1))))
                 last_swizz_on--;
         }
@@ -1446,6 +1467,8 @@ void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFuncti
             spv::Id result_type = utils::make_vector_or_scalar_type(b, vec_comp_type, static_cast<int>(ops.size()));
             spv::Id result = ops.size() == 1 ? ops[0] : b.createCompositeConstruct(result_type, ops);
             result = pack_one(b, utils, features, result, dest.type);
+            if (result == spv::NoResult)
+                return;
 
             if (dest.type == DataType::F16) {
                 const uint32_t lanes = (dest_mask >> (nearest_swizz_on + i)) & 3;
@@ -1587,8 +1610,8 @@ static float get_int_normalize_range_constants(DataType type) {
     case DataType::INT32:
         return 2147483647.0f;
     default:
-        assert(false);
-        return 0.0f;
+        LOG_WARN_ONCE("Unknown range of integer type {}", static_cast<int>(type));
+        return 255.0f;
     }
 }
 

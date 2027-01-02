@@ -286,30 +286,30 @@ bool USSETranslatorVisitor::i8mad(
     if ((csel0 != 0) || (asel0 != 0)) {
         // We build source0 (the add component in this loop)
         // Using OpVectorShuffle to construct the final one.
-        std::vector<spv::Id> shuffle_ops = { src0_add, src1_mul };
+        std::vector<spv::IdImmediate> shuffle_ops = { { true, src0_add }, { true, src1_mul } };
 
         switch (csel0) {
         case 0:
-            shuffle_ops.insert(shuffle_ops.end(), { 0, 1, 2 });
+            shuffle_ops.insert(shuffle_ops.end(), { { false, 0 }, { false, 1 }, { false, 2 } });
             break;
 
         case 1:
             // Use src1 rgb
-            shuffle_ops.insert(shuffle_ops.end(), { 4, 5, 6 });
+            shuffle_ops.insert(shuffle_ops.end(), { { false, 4 }, { false, 5 }, { false, 6 } });
             add_swizz_rgb_src0 = false;
 
             break;
 
         case 2:
             // Use src0 full alpha
-            shuffle_ops.insert(shuffle_ops.end(), { 3, 3, 3 });
+            shuffle_ops.insert(shuffle_ops.end(), { { false, 3 }, { false, 3 }, { false, 3 } });
             add_swizz_rgb = { usse::SwizzleChannel::C_W, usse::SwizzleChannel::C_W, usse::SwizzleChannel::C_W };
 
             break;
 
         case 3:
             // Use src1 full alpha
-            shuffle_ops.insert(shuffle_ops.end(), { 7, 7, 7 });
+            shuffle_ops.insert(shuffle_ops.end(), { { false, 7 }, { false, 7 }, { false, 7 } });
             add_swizz_rgb = { usse::SwizzleChannel::C_W, usse::SwizzleChannel::C_W, usse::SwizzleChannel::C_W };
             add_swizz_rgb_src0 = false;
 
@@ -323,12 +323,12 @@ bool USSETranslatorVisitor::i8mad(
         switch (asel0) {
         case 0:
             // Use src0 alpha
-            shuffle_ops.push_back(3);
+            shuffle_ops.push_back({ false, 3 });
             break;
 
         case 1:
             // Use src1 alpha
-            shuffle_ops.push_back(7);
+            shuffle_ops.push_back({ false, 7 });
             break;
 
         default:
@@ -340,7 +340,8 @@ bool USSETranslatorVisitor::i8mad(
     }
 
     spv::Id result = m_b.createBinOp(spv::OpIMul, m_b.getTypeId(src1_mul), src1_mul, src2_mul);
-    result = m_b.createBinOp(src0_neg ? spv::OpISub : spv::OpIAdd, m_b.getTypeId(src1_mul), result, src0_add);
+    // (what the selectors above picked: it was built and then not used)
+    result = m_b.createBinOp(src0_neg ? spv::OpISub : spv::OpIAdd, m_b.getTypeId(src1_mul), result, final_add);
     if (saturated) {
         const spv::Id uint_type = m_b.getTypeId(result);
         const spv::Id int_type = utils::make_vector_or_scalar_type(m_b, m_b.makeIntType(32), m_b.getNumComponents(result));
